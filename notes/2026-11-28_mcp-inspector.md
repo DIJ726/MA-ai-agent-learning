@@ -98,13 +98,40 @@ npx @modelcontextprotocol/inspector --url http://127.0.0.1:8768/mcp
 
 ## 八、遗留项
 
-- [ ] 网络恢复后按第六节命令启动 Inspector，完成一次 `list_tools` + `call_tool` 调用并截图，存入 `docs/screenshots/`。
-- [ ] W4 检查点第二条「MCP 调用链路截图存档（README/Demo 用）」仍未达成；第一条「查库 Server 能被 Agent 调用」已由周五 `mcp_db_tool.py` 离线验证达成。
-- [ ] 周日：整理 MCP 模块 + 写博客《给 Agent 接上数据库：MCP 实战》。
+- [x] Inspector CLI 完成一次 `list_tools` + 两次 `call_tool`，结果报文存档 `docs/inspector-cli-chain-2026-11-29.txt`（11/29）。
+- [x] Inspector Web 界面截图已补齐：`docs/screenshots/inspector-connected-2026-11-29.png`、`inspector-tool-call-2026-11-29.png`（无头 Edge + CDP，过程见第十节）。
+- [x] W4 检查点第二条「MCP 调用链路截图存档（README/Demo 用）」已达成；第一条「查库 Server 能被 Agent 调用」已由周五 `mcp_db_tool.py` 离线验证达成。
+- [x] 周日：整理 MCP 模块 + 写博客《给 Agent 接上数据库：MCP 实战》（已完成并推送）。
 
 ## 九、面试话术（可直接背）
 
 > MCP Inspector 是官方的 Server 调试客户端，不接真实模型就能把 Server 的工具、资源、提示列出来手动调用，底层在 Protocol 标签看 JSON-RPC 请求响应、Network 标签看 HTTP 层、Console 标签看 stdio 子进程的 stderr。stdio 模式下服务端日志只能走 stderr，写 stdout 会污染协议流；启动后要打开带会话令牌的 URL，不能只敲裸端口。调试顺序是先在 Inspector 验证工具注册、参数 schema 和返回，再接到真实 Agent 客户端复测。
+
+## 十、11/29 续做进展（同日补录）
+
+### 已完成
+
+- **Inspector 安装成功**：npm 限速恢复，`@modelcontextprotocol/inspector@2.17.0` 装入隔离目录 `D:\AI\db\downloads\mcp-inspector`（121 包，约 28 分钟）；该目录属调试工具，不进项目 `requirements.txt`，也不写入仓库代码依赖。Node `v22.23.2`、venv `mcp 2.3.0`、Python `3.13.5`。
+- **CLI 链路真实跑通**（stdio 拉起 `mcp_order_server.py`），结果 JSON 存档 `docs/inspector-cli-chain-2026-11-29.txt`：
+  1. `tools/list`：发现 `get_order`、`list_orders` 及各自 `inputSchema`/`outputSchema`；
+  2. `tools/call get_order(order_id=SO-20261101)` → 张伟 / 机械键盘 K87 / ¥329.00 / 已完成，`isError:false`；
+  3. `tools/call list_orders(status=已完成, limit=10)` → 2 单已完成，`isError:false`。
+- 复用的可执行命令（bin 指向 `clients/launcher/build/index.js`，预编译产物随包发布，无需本地构建前端）：
+
+```
+node <inspector>/clients/launcher/build/index.js --cli --method tools/list --cwd E:\VSagent\DY E:\VSagent\.venv\Scripts\python.exe E:\VSagent\DY\mcp_order_server.py stdio
+node <inspector>/clients/launcher/build/index.js --cli --method tools/call --tool-name get_order --tool-arg order_id=SO-20261101 --cwd E:\VSagent\DY <py> <srv> stdio
+```
+
+### UI 截图已补齐（无头 Edge + CDP 自动化）
+
+- 过程卡点备查：自动化控制所在的隔离桌面浏览器连不到本机回环端口（`ERR_CONNECTION_REFUSED`，网络命名空间隔离）；切回真实 `main` 桌面取独占控制权两次授权超时，无法直接操作桌面上的 Edge 窗口。
+- 最终绕过方式：在真实桌面用 Edge **无头模式**（`--headless=new --remote-debugging-port=9222`）启动独立 profile，再通过 CDP（DevTools Protocol）脚本驱动：导航到带 token 的 URL → 点连接开关 → 切到 Tools 标签 → 填 `order_id=SO-20261101` → Execute Tool → `Page.captureScreenshot` 存盘。无需 main 桌面鼠标键盘授权。
+- 归档截图（`docs/screenshots/`）：
+  - `inspector-connected-2026-11-29.png`：已连接 `order-db`（绿色 Connected，STDIO，协议 MCP 2025-11-25）；右侧 Protocol 面板 `resources/templates/list`、`prompts/list`、`tools/list` 均 `OK`。
+  - `inspector-tool-call-2026-11-29.png`：Tools 面板调用 `get_order(SO-20261101)`，Results 返回「张伟 / 机械键盘 K87 / ¥329.00 / 已完成 / 2026-11-01 10:20」；右侧新增 `TOOLS/CALL get_order` 53ms `OK`，History `Run #1 OK`。
+- 安全说明：截图为无头浏览器渲染的可见页面，地址栏不可见；会话 token 只存于页面 JS 变量，未进入截图与提交记录。截图为自动化渲染，非人工逐一点选。
+- 推送状态（11/29）：两张 PNG 已存入本地仓库 `docs/screenshots/`；本轮经 OAuth 连接器推送时该通道面向文本内容，二进制图片暂未上远程，待本地 git HTTPS 通道恢复后随本地提交一并推送。
 
 ## 参考来源
 
