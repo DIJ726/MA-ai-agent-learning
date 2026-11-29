@@ -1,0 +1,110 @@
+MCP Inspector CLI 调用链路存档 — 2026-11-29
+============================================================
+Inspector: @modelcontextprotocol/inspector 2.17.0 (Node v22.23.2)
+Transport: stdio
+Server:   python mcp_order_server.py stdio  (工作目录 E:\VSagent\DY)
+Python:   3.13.5, mcp 2.3.0
+说明: 以下为 Inspector Client 发起 list_tools / call_tool 后取回的结果 JSON（isError=false 即成功）。
+
+### 1) tools/list — 发现订单 Server 暴露的工具
+{
+  "tools": [
+    {
+      "name": "get_order",
+      "description": "按订单号查询一单，返回该订单的客户、商品、金额、状态和下单时间。\n\nArgs:\n    order_id: 订单号，例如 SO-20261101。\n",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "title": "Order Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "title": "get_orderArguments"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "title": "Result",
+            "type": "string"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "title": "get_orderOutput"
+      }
+    },
+    {
+      "name": "list_orders",
+      "description": "按客户名或订单状态筛选订单；条件留空则不过滤。返回最近的若干单。\n\nArgs:\n    customer: 客户名，模糊匹配；留空表示不限客户。\n    status: 订单状态（待支付/已支付/已发货/已完成）；留空表示不限状态。\n    limit: 最多返回条数，范围 1–50，默认 10。\n",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "customer": {
+            "default": "",
+            "title": "Customer",
+            "type": "string"
+          },
+          "status": {
+            "default": "",
+            "title": "Status",
+            "type": "string"
+          },
+          "limit": {
+            "default": 10,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "title": "list_ordersArguments"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "title": "Result",
+            "type": "string"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "title": "list_ordersOutput"
+      }
+    }
+  ]
+}
+
+### 2) tools/call — get_order(order_id=SO-20261101)
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "订单详情：\nSO-20261101 | 张伟 | 机械键盘 K87 | ¥329.00 | 已完成 | 2026-11-01 10:20"
+    }
+  ],
+  "structuredContent": {
+    "result": "订单详情：\nSO-20261101 | 张伟 | 机械键盘 K87 | ¥329.00 | 已完成 | 2026-11-01 10:20"
+  },
+  "isError": false
+}
+
+### 3) tools/call — list_orders(status=已完成, limit=10)
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "共 2 单（按下单时间倒序）：\nSO-20261104 | 王强 | USB 扩展坞 | ¥219.90 | 已完成 | 2026-11-08 16:30\nSO-20261101 | 张伟 | 机械键盘 K87 | ¥329.00 | 已完成 | 2026-11-01 10:20"
+    }
+  ],
+  "structuredContent": {
+    "result": "共 2 单（按下单时间倒序）：\nSO-20261104 | 王强 | USB 扩展坞 | ¥219.90 | 已完成 | 2026-11-08 16:30\nSO-20261101 | 张伟 | 机械键盘 K87 | ¥329.00 | 已完成 | 2026-11-01 10:20"
+  },
+  "isError": false
+}
+
