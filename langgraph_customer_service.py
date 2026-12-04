@@ -9,9 +9,24 @@
   - 周四：分类节点接 LLM 做意图判定（失败降级关键词规则）；订单分支接既有
     MCP 查单工具（get_order / list_orders），产品分支接本地推荐工具
     recommend_products；闲聊分支接 LLM 应答，异常兜固定话术。
+  - 周五：Human-in-the-loop（人工在环）。新增下单意图 order_create，走到
+    confirm_node 时用 LangGraph ``interrupt()`` 中断等待人工确认；外部决策经
+    ``Command(resume=...)`` 恢复，批准走占位下单、拒绝取消订单。中断期间图状态
+    由 Checkpointer 保存，不自动放行。
 
 周四链路：``normalize → classify(LLM 判定/关键词兜底) →
 (订单 / 产品 / 闲聊) → finalize``。
+
+周五链路（下单分支）：``normalize → classify → confirm_node(interrupt 中断) →
+[批准 approved_node / 拒绝 rejected_node] → finalize``。
+
+Human-in-the-loop 要点（探针实测，LangGraph 1.2.24）：
+  - 节点内 ``decision = interrupt(payload)``：首次执行到这里图暂停，返回值带
+    ``__interrupt__``，payload 可从 ``graph.get_state(config).tasks[*].interrupts[*].value``
+    读回；此时 decision / reply 尚未落盘。
+  - 人工决策后 ``graph.invoke(Command(resume=decision), config)`` 恢复，节点从
+    ``interrupt()`` 处继续，``interrupt()`` 返回 resume 传入的值。
+  - 批准 / 拒绝由条件边分流；非批准一律按拒绝处理，避免默认放行。
 
 依赖注入（对齐 min_agent.ReActAgent 的 llm 注入约定）：
   - ``classify_llm(messages) -> dict|None``：默认走 chat_with_llm.chat_json 拿结构化意图；
@@ -29,18 +44,20 @@ Checkpointer 使用要点（探针实测，LangGraph 1.2 默认 reducer）：
 离线自测：分类 / 闲聊 LLM 全部注入假实现，不读取密钥、不发起真实 HTTP；订单工具走本地
 SQLite（MCP 内存直连），不连外部服务。真实 LLM 端到端链路本轮未在有网环境下验证。
 
-后续任务分工（本周排期，不在今天实现）：
-  - 周五：Human-in-the-loop，下单前人工确认中断节点。
+边界说明（周五）：批准后的下单是本地占位工具 create_order，只生成占位订单号，未接
+真实库存 / 支付 / 订单创建；人工决策由外部 resume 传入，图在中断处等待，不会自动批准。
 """
 
 from __future__ import annotations
 
 import re
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, TypedDict
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 
 import chat_with_llm
 from tools import TOOL_REGISTRY, Tool, execute_tool
@@ -51,7 +68,9 @@ from tools import TOOL_REGISTRY, Tool, execute_tool
 INTENT_ORDER = "order_query"
 INTENT_PRODUCT = "product_recommend"
 INTENT_CHITCHAT = "chitchat"
+INTENT_ORDER_CREATE = "order_create"
 
+_ORDER_CREATE_KEYWORDS = ("下单", "购买", "买", "拍", "预订", "订一台", "来一台", "我要买")
 _ORDER_KEYWORDS = ("订单", "单号", "物流", "快递", "so-", "查询", "查一下")
 _PRODUCT_KEYWORDS = ("推荐", "产品", "商品", "价格", "报价", "键盘", "鼠标", "哪款", "介绍")
 
@@ -59,14 +78,16 @@ INTENT_TO_NODE = {
     INTENT_ORDER: "order_node",
     INTENT_PRODUCT: "product_node",
     INTENT_CHITCHAT: "chat_node",
+    INTENT_ORDER_CREATE: "confirm_node",
 }
 
 _INTENT_SYSTEM_PROMPT = (
-    "你是电商客服的意图分类器。只把用户消息归到以下三类之一：\n"
+    "你是电商客服的意图分类器。只把用户消息归到以下四类之一：\n"
     f"- {INTENT_ORDER}：查询订单、单号、物流、快递、售后进度。\n"
     f"- {INTENT_PRODUCT}：咨询、推荐、比较商品 / 产品 / 价格。\n"
+    f"- {INTENT_ORDER_CREATE}：明确要购买、下单、拍单、订一台商品。\n"
     f"- {INTENT_CHITCHAT}：寒暄、闲聊、与订单和商品无关的内容。\n"
-    '只输出 JSON：{"intent": "三选一", "reason": "一句话理由"}。'
+    '只输出 JSON：{"intent": "四选一", "reason": "一句话理由"}。'
 )
 
 _CHAT_SYSTEM_PROMPT = (
@@ -75,6 +96,9 @@ _CHAT_SYSTEM_PROMPT = (
 
 # 订单号形如 SO-20261101（大小写不敏感）
 _ORDER_ID_PATTERN = re.compile(r"so-\d+", re.IGNORECASE)
+
+# 人工批准认可的表达；其余一律按拒绝处理，避免默认放行
+_APPROVE_WORDS = {"approve", "yes", "true", "1", "确认", "同意", "批准", "可以"}
 
 
 # ---------------------------------------------------------------------------
@@ -113,6 +137,13 @@ def recommend_products(arguments: dict[str, Any]) -> str:
     if not query:
         lines.append("（未指定偏好，以上为热门款式）")
     return "\n".join(lines)
+
+
+def create_order(arguments: dict[str, Any]) -> str:
+    """占位下单工具：人工批准后登记占位订单号；未接真实库存 / 支付，结果以文本回传。"""
+    summary = str(arguments.get("summary", "")).strip()
+    order_no = "SO-PENDING-" + uuid.uuid4().hex[:6].upper()
+    return f"占位订单 {order_no} 已登记（人工已批准，未接真实库存 / 支付）：{summary}"
 
 
 # ---------------------------------------------------------------------------
@@ -159,6 +190,8 @@ class CustomerState(TypedDict):
         last_node: 本轮走到的处理分支节点名。
         tool_observation: 本轮工具返回的观察文本（闲聊为空）。
         tool_calls: 本轮调用的工具名与入参摘要（仅本轮，不跨轮累积）。
+        decision: 下单人工确认结果，``approve`` / ``reject``；中断等待期间未落盘。
+        order_summary: 待确认下单摘要，供中断 payload 与批准后下单工具复用。
         history: 跨轮累积的问答历史，元素为 ``{"role": ..., "content": ...}``。
         turns: 已完成的轮次计数。
         steps: 本轮节点链路（仅本轮，不跨轮累积）。
@@ -172,6 +205,8 @@ class CustomerState(TypedDict):
     last_node: str
     tool_observation: str
     tool_calls: list[dict[str, str]]
+    decision: str
+    order_summary: str
     history: list[dict[str, str]]
     turns: int
     steps: list[str]
@@ -202,13 +237,29 @@ def _ensure_tools() -> None:
             func=recommend_products,
         )
 
+    if "create_order" not in TOOL_REGISTRY:
+        TOOL_REGISTRY["create_order"] = Tool(
+            name="create_order",
+            description="人工批准后登记占位订单；未接真实库存 / 支付。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string", "description": "待下单商品 / 需求摘要"}
+                },
+                "required": ["summary"],
+            },
+            func=create_order,
+        )
+
 
 # ---------------------------------------------------------------------------
 # Node：纯函数，读 state，返回要合并进 state 的字段更新（依赖经闭包注入）
 # ---------------------------------------------------------------------------
 def _classify_keyword(normalized: str) -> str:
-    """离线关键词规则识别意图；先命中先归类，未命中归闲聊。"""
+    """离线关键词规则识别意图；先命中先归类，未命中归闲聊。下单意图优先于查单 / 推荐。"""
     text = normalized
+    if any(kw in text for kw in _ORDER_CREATE_KEYWORDS):
+        return INTENT_ORDER_CREATE
     if any(kw in text for kw in _ORDER_KEYWORDS):
         return INTENT_ORDER
     if any(kw in text for kw in _PRODUCT_KEYWORDS):
@@ -295,6 +346,37 @@ def _build_nodes(deps: ServiceDeps) -> dict[str, Callable[[CustomerState], dict[
             "tool_calls": [],
         }
 
+    def confirm_node(state: CustomerState) -> dict[str, Any]:
+        """下单确认中断节点：interrupt 暂停等待人工决策；恢复后拿到审批结果。
+
+        首次执行到 ``interrupt`` 图即暂停，payload 暴露待确认摘要；人工决策经
+        ``Command(resume=...)`` 传回，``interrupt()`` 返回该值。非批准一律按拒绝处理。
+        """
+        summary = f"待确认下单：{state.get('user_input', '').strip()}"
+        raw = interrupt({"action": "confirm_order", "summary": summary})
+        decision = "approve" if str(raw).strip().lower() in _APPROVE_WORDS else "reject"
+        return {"decision": decision, "order_summary": summary, "last_node": "confirm_node"}
+
+    def approved_node(state: CustomerState) -> dict[str, Any]:
+        """批准分支：调用占位下单工具登记订单（未接真实库存 / 支付）。"""
+        summary = state.get("order_summary", "")
+        observation = deps.tool_executor("create_order", {"summary": summary})
+        return {
+            "reply": observation,
+            "last_node": "approved_node",
+            "tool_observation": observation,
+            "tool_calls": [{"tool": "create_order", "arguments": f'{{"summary": "{summary}"}}'}],
+        }
+
+    def rejected_node(state: CustomerState) -> dict[str, Any]:
+        """拒绝分支：取消下单，不调用任何下单工具。"""
+        return {
+            "reply": "已人工拒绝，订单未创建。",
+            "last_node": "rejected_node",
+            "tool_observation": "",
+            "tool_calls": [],
+        }
+
     def finalize_node(state: CustomerState) -> dict[str, Any]:
         """收尾节点：把本轮问答追加进历史，轮次 +1，汇总本轮链路。
 
@@ -317,6 +399,9 @@ def _build_nodes(deps: ServiceDeps) -> dict[str, Callable[[CustomerState], dict[
         "order_node": order_node,
         "product_node": product_node,
         "chat_node": chat_node,
+        "confirm_node": confirm_node,
+        "approved_node": approved_node,
+        "rejected_node": rejected_node,
         "finalize": finalize_node,
     }
 
@@ -327,6 +412,11 @@ def _build_nodes(deps: ServiceDeps) -> dict[str, Callable[[CustomerState], dict[
 def route_by_intent(state: CustomerState) -> str:
     """条件边路由函数：按意图返回对应处理节点名；未知意图兜底闲聊。"""
     return INTENT_TO_NODE.get(state.get("intent", ""), "chat_node")
+
+
+def route_confirm(state: CustomerState) -> str:
+    """确认节点后的分流：批准走下单占位，其余一律走拒绝取消。"""
+    return "approved_node" if state.get("decision") == "approve" else "rejected_node"
 
 
 # ---------------------------------------------------------------------------
@@ -353,6 +443,11 @@ def build_graph(checkpointer: Any | None = None, deps: ServiceDeps | None = None
     builder.add_edge("order_node", "finalize")
     builder.add_edge("product_node", "finalize")
     builder.add_edge("chat_node", "finalize")
+
+    builder.add_conditional_edges("confirm_node", route_confirm)
+    builder.add_edge("approved_node", "finalize")
+    builder.add_edge("rejected_node", "finalize")
+
     builder.add_edge("finalize", END)
 
     return builder.compile(checkpointer=checkpointer)
@@ -371,6 +466,12 @@ class CustomerServiceAgent:
         agent = CustomerServiceAgent()
         agent.chat("我想查一下订单 SO-20261101", thread_id="u1")
         agent.chat("推荐一款机械键盘", thread_id="u1")  # 同线程，历史保留
+
+        # 下单分支会在 confirm_node 中断；查看待确认摘要后，按人工决策恢复::
+
+        pending = agent.chat("我要买一把机械键盘", thread_id="u1")
+        agent.pending_interrupt("u1")          # {'action': 'confirm_order', 'summary': ...}
+        agent.resume("approve", thread_id="u1")  # 批准 → 占位下单；reject → 取消
     """
 
     def __init__(
@@ -400,6 +501,20 @@ class CustomerServiceAgent:
         state = self._graph.get_state(config)
         return dict(state.values) if state and state.values else {}
 
+    def resume(self, decision: str, thread_id: str = "default") -> dict[str, Any]:
+        """人工决策后恢复中断的图；``decision`` 为 approve / reject（或等价认可表达）。"""
+        config = {"configurable": {"thread_id": thread_id}}
+        return self._graph.invoke(Command(resume=decision), config=config)
+
+    def pending_interrupt(self, thread_id: str = "default") -> Optional[dict[str, Any]]:
+        """读取当前等待人工确认的中断 payload；无中断时返回 None。"""
+        config = {"configurable": {"thread_id": thread_id}}
+        state = self._graph.get_state(config)
+        for task in state.tasks:
+            for item in getattr(task, "interrupts", []) or []:
+                return getattr(item, "value", item)
+        return None
+
 
 # ---------------------------------------------------------------------------
 # 离线自测：假 LLM + 本地 MCP 订单库；覆盖查单 / 列单 / 推荐 / 闲聊 / 兜底 / 持久化
@@ -412,6 +527,8 @@ def _self_check() -> None:
     def fake_classify(messages: list[dict]) -> dict:
         """假分类器：按关键词返回意图 JSON，模拟 chat_json 的结构化输出。"""
         user = messages[-1]["content"]
+        if any(k in user for k in ("下单", "购买", "买", "拍", "预订", "订一台", "来一台", "我要买")):
+            return {"intent": INTENT_ORDER_CREATE, "reason": "下单意图"}
         if any(k in user for k in ("订单", "单号", "物流", "快递", "so-", "查")):
             return {"intent": INTENT_ORDER, "reason": "订单相关"}
         if any(k in user for k in ("推荐", "产品", "商品", "键盘", "鼠标", "价格", "哪款", "介绍")):
@@ -475,7 +592,37 @@ def _self_check() -> None:
     assert len(snap.get("history", [])) == 6, snap
     print("[快照 t1]", f"turns={snap['turns']} history={len(snap['history'])} 条")
 
-    print("\n=== 客服工作流自测通过：LLM 分类(可降级) + MCP 查单 + 本地推荐 + 闲聊 + 持久化 ===")
+    # 8. 下单分支：首次 invoke 在 confirm_node 中断，等待人工确认
+    pending = agent.chat("我要买一把机械键盘", thread_id="t4")
+    assert pending["intent"] == INTENT_ORDER_CREATE, pending["intent"]
+    assert "__interrupt__" in pending, sorted(pending.keys())
+    payload = agent.pending_interrupt("t4")
+    assert payload and payload["action"] == "confirm_order", payload
+    assert "键盘" in payload["summary"], payload
+    print("[t4 下单·中断]", "等待人工确认:", payload["summary"])
+
+    # 中断期间快照未落盘 decision / reply，图停在确认节点等待恢复
+    mid = agent.snapshot("t4")
+    assert not mid.get("decision"), mid
+    assert not mid.get("reply"), mid
+
+    # 9. 人工批准 → 恢复走占位下单工具
+    approved = agent.resume("approve", thread_id="t4")
+    assert approved["decision"] == "approve", approved["decision"]
+    assert approved["last_node"] == "approved_node"
+    assert "占位订单" in approved["reply"] and "已登记" in approved["reply"], approved["reply"]
+    print("[t4 批准]", approved["reply"])
+
+    # 10. 另一线程：人工拒绝 → 取消下单，不调用任何下单工具
+    agent.chat("拍一个无线鼠标", thread_id="t5")
+    rejected = agent.resume("reject", thread_id="t5")
+    assert rejected["decision"] == "reject", rejected["decision"]
+    assert rejected["last_node"] == "rejected_node"
+    assert "未创建" in rejected["reply"], rejected["reply"]
+    assert rejected["tool_calls"] == [], rejected["tool_calls"]
+    print("[t5 拒绝]", rejected["reply"])
+
+    print("\n=== 客服工作流自测通过：LLM 分类(可降级) + MCP 查单 + 本地推荐 + 闲聊 + 持久化 + HITL 人工确认 ===")
 
 
 if __name__ == "__main__":
