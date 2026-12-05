@@ -13,12 +13,19 @@
     confirm_node 时用 LangGraph ``interrupt()`` 中断等待人工确认；外部决策经
     ``Command(resume=...)`` 恢复，批准走占位下单、拒绝取消订单。中断期间图状态
     由 Checkpointer 保存，不自动放行。
+  - 周六：补全条件分支与异常回退。normalize 后先判空输入 → empty_node 直接提示，
+    不进分类 / 不调工具；未知意图仍兜底闲聊；三个工具节点（查单 / 推荐 / 下单）
+    把工具调用包进兜底，工具抛异常时回可读错误话术，不裸奔堆栈、不误报成功。
 
 周四链路：``normalize → classify(LLM 判定/关键词兜底) →
 (订单 / 产品 / 闲聊) → finalize``。
 
 周五链路（下单分支）：``normalize → classify → confirm_node(interrupt 中断) →
 [批准 approved_node / 拒绝 rejected_node] → finalize``。
+
+周六链路（空输入 / 工具异常兜底）：
+``normalize → route_empty → [empty_node / classify → …] → finalize``；
+工具节点内部 ``_safe_invoke`` 兜住工具异常，回退错误话术。
 
 Human-in-the-loop 要点（探针实测，LangGraph 1.2.24）：
   - 节点内 ``decision = interrupt(payload)``：首次执行到这里图暂停，返回值带
@@ -50,6 +57,7 @@ SQLite（MCP 内存直连），不连外部服务。真实 LLM 端到端链路�
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from dataclasses import dataclass
@@ -146,6 +154,32 @@ def create_order(arguments: dict[str, Any]) -> str:
     return f"占位订单 {order_no} 已登记（人工已批准，未接真实库存 / 支付）：{summary}"
 
 
+def _safe_invoke(
+    tool_executor: Callable[[str, dict[str, Any]], str],
+    name: str,
+    arguments: dict[str, Any],
+) -> tuple[str, dict[str, str], Optional[str]]:
+    """工具调用兜底：执行器抛异常时转可读错误文本，不把异常抛断整轮流程。
+
+    Returns:
+        (observation, record, error):
+        observation 为工具返回文本；异常时是兜底错误话术。
+        record 为 tool_calls 里的登记条目（含 ``error`` 键仅在异常时）。
+        error 为 None 表示调用正常；否则是 ``异常类型: 消息``。
+    """
+    record: dict[str, str] = {
+        "tool": name,
+        "arguments": json.dumps(arguments, ensure_ascii=False),
+    }
+    try:
+        observation = tool_executor(name, arguments)
+        return observation, record, None
+    except Exception as exc:  # noqa: BLE001 - 对齐 execute_tool / MCP 桥接的文本兜底
+        error = f"{type(exc).__name__}: {exc}"
+        record["error"] = error
+        return f"工具 {name} 暂时不可用：{error}，请稍后再试。", record, error
+
+
 # ---------------------------------------------------------------------------
 # 依赖默认实现：默认走既有 LLM 层；自测时由门面注入假实现
 # ---------------------------------------------------------------------------
@@ -195,6 +229,8 @@ class CustomerState(TypedDict):
         history: 跨轮累积的问答历史，元素为 ``{"role": ..., "content": ...}``。
         turns: 已完成的轮次计数。
         steps: 本轮节点链路（仅本轮，不跨轮累积）。
+        route_note: 兜底 / 备注标记，如 ``empty_input`` / ``tool_error``；
+        正常分支为空字符串。
     """
 
     user_input: str
@@ -210,6 +246,7 @@ class CustomerState(TypedDict):
     history: list[dict[str, str]]
     turns: int
     steps: list[str]
+    route_note: str
 
 
 # ---------------------------------------------------------------------------
@@ -298,35 +335,53 @@ def _build_nodes(deps: ServiceDeps) -> dict[str, Callable[[CustomerState], dict[
         return {"intent": intent, "classify_source": source}
 
     def order_node(state: CustomerState) -> dict[str, Any]:
-        """订单分支：抽到单号查具体一单；否则列近期订单并提示补单号。"""
+        """订单分支：抽到单号查具体一单；否则列近期订单并提示补单号。
+
+        工具调用经 ``_safe_invoke`` 兜底：执行器抛异常时回可读错误话术，
+        不裸奔堆栈，也不误报查到订单。
+        """
         raw = state.get("user_input", "")
         calls: list[dict[str, str]] = []
+        note = ""
         match = _ORDER_ID_PATTERN.search(raw)
         if match:
             order_id = match.group(0).upper()
-            observation = deps.tool_executor("get_order", {"order_id": order_id})
-            calls.append({"tool": "get_order", "arguments": f'{{"order_id": "{order_id}"}}'})
+            observation, record, error = _safe_invoke(
+                deps.tool_executor, "get_order", {"order_id": order_id}
+            )
+            calls.append(record)
             reply = observation
         else:
-            observation = deps.tool_executor("list_orders", {"limit": 5})
-            calls.append({"tool": "list_orders", "arguments": '{"limit": 5}'})
-            reply = "你还没有提供订单号，以下是近期订单；告诉我单号我再帮你细查：\n" + observation
+            observation, record, error = _safe_invoke(
+                deps.tool_executor, "list_orders", {"limit": 5}
+            )
+            calls.append(record)
+            if error is None:
+                reply = "你还没有提供订单号，以下是近期订单；告诉我单号我再帮你细查：\n" + observation
+            else:
+                reply = observation
+        if error is not None:
+            note = "tool_error"
         return {
             "reply": reply,
             "last_node": "order_node",
             "tool_observation": observation,
             "tool_calls": calls,
+            "route_note": note,
         }
 
     def product_node(state: CustomerState) -> dict[str, Any]:
-        """产品分支：按关键词调用本地推荐工具。"""
+        """产品分支：按关键词调用本地推荐工具；工具异常回兜底话术。"""
         query = state.get("normalized", "")
-        observation = deps.tool_executor("recommend_products", {"query": query})
+        observation, record, error = _safe_invoke(
+            deps.tool_executor, "recommend_products", {"query": query}
+        )
         return {
             "reply": observation,
             "last_node": "product_node",
             "tool_observation": observation,
-            "tool_calls": [{"tool": "recommend_products", "arguments": f'{{"query": "{query}"}}'}],
+            "tool_calls": [record],
+            "route_note": "tool_error" if error is not None else "",
         }
 
     def chat_node(state: CustomerState) -> dict[str, Any]:
@@ -346,6 +401,16 @@ def _build_nodes(deps: ServiceDeps) -> dict[str, Callable[[CustomerState], dict[
             "tool_calls": [],
         }
 
+    def empty_node(state: CustomerState) -> dict[str, Any]:
+        """空输入分支：不进分类、不调工具，直接回友好提示。"""
+        return {
+            "reply": "你还没有说具体需求；可以告诉我订单号、想了解的商品，或直接描述问题。",
+            "last_node": "empty_node",
+            "tool_observation": "",
+            "tool_calls": [],
+            "route_note": "empty_input",
+        }
+
     def confirm_node(state: CustomerState) -> dict[str, Any]:
         """下单确认中断节点：interrupt 暂停等待人工决策；恢复后拿到审批结果。
 
@@ -358,14 +423,24 @@ def _build_nodes(deps: ServiceDeps) -> dict[str, Callable[[CustomerState], dict[
         return {"decision": decision, "order_summary": summary, "last_node": "confirm_node"}
 
     def approved_node(state: CustomerState) -> dict[str, Any]:
-        """批准分支：调用占位下单工具登记订单（未接真实库存 / 支付）。"""
+        """批准分支：调用占位下单工具登记订单（未接真实库存 / 支付）。
+
+        下单工具异常时回「下单未成功」话术，不能在失败时误报订单已登记。
+        """
         summary = state.get("order_summary", "")
-        observation = deps.tool_executor("create_order", {"summary": summary})
+        observation, record, error = _safe_invoke(
+            deps.tool_executor, "create_order", {"summary": summary}
+        )
+        if error is not None:
+            reply = f"下单未成功：{error}，请稍后重试或联系人工。"
+        else:
+            reply = observation
         return {
-            "reply": observation,
+            "reply": reply,
             "last_node": "approved_node",
             "tool_observation": observation,
-            "tool_calls": [{"tool": "create_order", "arguments": f'{{"summary": "{summary}"}}'}],
+            "tool_calls": [record],
+            "route_note": "tool_error" if error is not None else "",
         }
 
     def rejected_node(state: CustomerState) -> dict[str, Any]:
@@ -386,7 +461,11 @@ def _build_nodes(deps: ServiceDeps) -> dict[str, Callable[[CustomerState], dict[
             {"role": "user", "content": state.get("user_input", "")},
             {"role": "assistant", "content": state.get("reply", "")},
         ]
-        steps = ["normalize", "classify", state.get("last_node", ""), "finalize"]
+        last = state.get("last_node", "")
+        steps = ["normalize"]
+        if last != "empty_node":
+            steps.append("classify")
+        steps += [last, "finalize"]
         return {
             "history": history,
             "turns": state.get("turns", 0) + 1,
@@ -399,6 +478,7 @@ def _build_nodes(deps: ServiceDeps) -> dict[str, Callable[[CustomerState], dict[
         "order_node": order_node,
         "product_node": product_node,
         "chat_node": chat_node,
+        "empty_node": empty_node,
         "confirm_node": confirm_node,
         "approved_node": approved_node,
         "rejected_node": rejected_node,
@@ -407,8 +487,13 @@ def _build_nodes(deps: ServiceDeps) -> dict[str, Callable[[CustomerState], dict[
 
 
 # ---------------------------------------------------------------------------
-# 条件路由：读 state["intent"] 返回目标节点名
+# 条件路由：读 state 返回目标节点名
 # ---------------------------------------------------------------------------
+def route_empty(state: CustomerState) -> str:
+    """规范化后分支：空输入直接去 empty_node 提示，否则进意图分类。"""
+    return "empty_node" if not state.get("normalized", "").strip() else "classify"
+
+
 def route_by_intent(state: CustomerState) -> str:
     """条件边路由函数：按意图返回对应处理节点名；未知意图兜底闲聊。"""
     return INTENT_TO_NODE.get(state.get("intent", ""), "chat_node")
@@ -437,12 +522,13 @@ def build_graph(checkpointer: Any | None = None, deps: ServiceDeps | None = None
         builder.add_node(name, func)
 
     builder.add_edge(START, "normalize")
-    builder.add_edge("normalize", "classify")
+    builder.add_conditional_edges("normalize", route_empty)
     builder.add_conditional_edges("classify", route_by_intent)
 
     builder.add_edge("order_node", "finalize")
     builder.add_edge("product_node", "finalize")
     builder.add_edge("chat_node", "finalize")
+    builder.add_edge("empty_node", "finalize")
 
     builder.add_conditional_edges("confirm_node", route_confirm)
     builder.add_edge("approved_node", "finalize")
@@ -622,7 +708,37 @@ def _self_check() -> None:
     assert rejected["tool_calls"] == [], rejected["tool_calls"]
     print("[t5 拒绝]", rejected["reply"])
 
-    print("\n=== 客服工作流自测通过：LLM 分类(可降级) + MCP 查单 + 本地推荐 + 闲聊 + 持久化 + HITL 人工确认 ===")
+    # 11. 空输入：直接 empty_node 提示，不进分类、不调工具
+    empty = agent.chat("   ", thread_id="e1")
+    assert empty["last_node"] == "empty_node", empty["last_node"]
+    assert empty["tool_calls"] == [], empty["tool_calls"]
+    assert empty["route_note"] == "empty_input", empty["route_note"]
+    assert "具体需求" in empty["reply"], empty["reply"]
+    print("[e1 空输入]", empty["reply"])
+
+    # 12. 工具执行器抛异常：查单节点兜错误话术，不崩溃、不误报查到订单
+    def flaky_executor(name: str, arguments: dict[str, Any]) -> str:
+        raise RuntimeError("订单库连接断开")
+
+    flaky = CustomerServiceAgent(
+        classify_llm=fake_classify, chat_llm=fake_chat, tool_executor=flaky_executor
+    )
+    down = flaky.chat("帮我查一下 SO-20261101", thread_id="f1")
+    assert down["last_node"] == "order_node", down["last_node"]
+    assert "暂时不可用" in down["reply"], down["reply"]
+    assert down["route_note"] == "tool_error", down["route_note"]
+    assert "error" in down["tool_calls"][0], down["tool_calls"]
+    print("[f1 查单工具异常兜底]", down["reply"])
+
+    # 13. 批准后下单工具异常：回「下单未成功」，不能误报订单已登记
+    flaky.chat("我要买一把机械键盘", thread_id="f2")
+    fail_order = flaky.resume("approve", thread_id="f2")
+    assert fail_order["last_node"] == "approved_node", fail_order["last_node"]
+    assert "下单未成功" in fail_order["reply"], fail_order["reply"]
+    assert "已登记" not in fail_order["reply"], fail_order["reply"]
+    print("[f2 下单失败兜底]", fail_order["reply"])
+
+    print("\n=== 客服工作流自测通过：LLM 分类(可降级) + MCP 查单 + 本地推荐 + 闲聊 + 持久化 + HITL 人工确认 + 空输入/工具异常兜底 ===")
 
 
 if __name__ == "__main__":
