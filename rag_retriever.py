@@ -1,0 +1,608 @@
+'''rag_retriever.py — RAG 检索链路（第 6 周周三 + 周四产物）。
+
+计划原文两天编码待办：周三「文档切分 + 建向量库」、周四「RAG 检索链路：
+Embedding→召回→重排→拼接 → 接入产品知识库」。周三时间片实际被「Agent 接工具与记忆」
+占用，故今天一并补齐。
+
+四段链路：
+  1. Embedding：文本 → 稠密向量。默认离线 HashingEmbedder（词 + 中文单字 + 中文双字
+     带符号哈希到 256 维再 L2 归一化），接口与 DashScopeEmbedder 一致，可换真实模型。
+  2. 召回：VectorStore 暴力余弦 top_k，只留 add / search / save / load 四动作，
+     与 Chroma / FAISS 对应能力同形，换库只改这一层。
+  3. 重排：向量分 + 查询词覆盖度加权（默认 alpha=0.6），纠正「向量近但答非所问」。
+  4. 拼接：按字符预算裁剪，带 [编号] 来源标注，进 system/user 提示交给 LLM 生成。
+
+约定（沿用仓库既有风格）：LLM 与 Embedder 可注入；默认 LLM 懒加载不读 .env；
+空库 / 空召回不调 LLM，异常一律兜成可读话术；不引入 chromadb / faiss / numpy / pypdf
+（venv 均未安装），PDF 走可选 pypdf，缺失时抛 RuntimeError 并提示改用同名 .md。
+
+离线自测：python rag_retriever.py
+真实问答：python rag_retriever.py --ask 哪款键盘适合办公
+'''
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+ROOT = Path(__file__).resolve().parent
+KNOWLEDGE_DIR = ROOT / 'data' / 'knowledge'
+DEFAULT_INDEX_PATH = ROOT / 'data' / 'rag_index.json'
+
+NL = chr(10)
+_CJK_LO = chr(0x4E00)
+_CJK_HI = chr(0x9FFF)
+_WORD_RE = re.compile('[a-z0-9_]+')
+_CJK_RE = re.compile('[' + _CJK_LO + '-' + _CJK_HI + ']')
+_BREAK_RE = re.compile('[。！？；' + NL + ']+')
+_HEADING_RE = re.compile('^#{1,6} .+$', re.M)
+_DOC_SUFFIXES = ('.md', '.txt', '.pdf')
+
+LlmFn = Callable[[list[dict[str, str]]], str]
+
+
+# ---------------------------------------------------------------------------
+# 一、文档切分
+# ---------------------------------------------------------------------------
+@dataclass
+class Chunk:
+    '''切分后的最小检索单元：编号、来源文档、文档内序号、正文、附加信息。'''
+
+    chunk_id: str
+    doc_id: str
+    index: int
+    text: str
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+def _normalize(text: str) -> str:
+    '''统一换行符并去首尾空白。'''
+    return (text or '').replace(chr(13) + NL, NL).replace(chr(13), NL).strip()
+
+
+def chunk_text(text: str, chunk_size: int = 180, overlap: int = 60,
+               doc_id: str = 'doc') -> list[Chunk]:
+    '''按字符长度切块：优先在句末断开，相邻块保留 overlap 字符重叠，块首补所属小节标题。
+
+    overlap 是为了避免关键句被切断后两边都召回不全；标题补全是为了让从半截小节开始的块
+    不丢失上下文（例如只写「- 售价：¥329.00」却不知道是哪个产品）。
+
+    Raises:
+        ValueError: chunk_size 非正，或 overlap 不在 [0, chunk_size) 区间。
+    '''
+    if chunk_size <= 0:
+        raise ValueError('chunk_size 必须为正整数')
+    if overlap < 0 or overlap >= chunk_size:
+        raise ValueError('overlap 必须满足 0 <= overlap < chunk_size')
+
+    normalized = _normalize(text)
+    if not normalized:
+        return []
+
+    breaks = [m.end() for m in _BREAK_RE.finditer(normalized)]
+    heads = [(m.start(), m.group(0).strip()) for m in _HEADING_RE.finditer(normalized)]
+    pieces: list[tuple[str, str]] = []
+    start, total = 0, len(normalized)
+    while start < total:
+        end = min(start + chunk_size, total)
+        if end < total:
+            floor = start + max(1, int(chunk_size * 0.6))  # 只在块长 60% 之后找句末，避免块过碎
+            candidates = [b for b in breaks if floor <= b <= end]
+            if candidates:
+                end = max(candidates)
+        body = normalized[start:end].strip()
+        if body:
+            heading = ''
+            for pos, title in heads:
+                if pos < start:
+                    heading = title
+                elif pos < end:
+                    heading = heading or title
+                    break
+            pieces.append((body, heading))
+        if end >= total:
+            break
+        prev_start = start
+        start = max(start + 1, end - overlap)
+        # 回退到行首，避免下一块从半截行开头（重叠变长几字符，换可读性）
+        nl = normalized.rfind(NL, 0, start)
+        if nl != -1 and start - nl <= 50 and nl + 1 > prev_start:
+            start = nl + 1
+        while start < total and normalized[start] in (' ', NL, chr(9)):
+            start += 1
+
+    out: list[Chunk] = []
+    for i, (body, heading) in enumerate(pieces):
+        first = body.split(NL, 1)[0]
+        text_body = body if (not heading or first == heading) else heading + NL + body
+        out.append(Chunk(doc_id + '#' + str(i), doc_id, i, text_body,
+                         {'chars': len(body), 'heading': heading}))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 二、Embedding
+# ---------------------------------------------------------------------------
+def _lex_features(text: str) -> list[str]:
+    '''词面特征：英文/数字词 + 中文单字 + 中文双字；离线向量与重排共用。'''
+    low = (text or '').lower()
+    words = _WORD_RE.findall(low)
+    chars = _CJK_RE.findall(low)
+    grams = [chars[i] + chars[i + 1] for i in range(len(chars) - 1)]
+    return words + chars + grams
+
+
+@dataclass
+class HashingEmbedder:
+    '''离线稠密向量（hashing trick）：特征用 md5 映射到维度，摘要奇偶取 ±1 压碰撞偏置，
+    最后 L2 归一化使余弦等价于点积。不需要训练、不依赖第三方库。'''
+
+    dim: int = 256
+    name: str = 'hashing-ngram-256'
+
+    def embed(self, texts: list[str], kind: str = 'document') -> list[list[float]]:
+        return [self._vector(t) for t in texts]
+
+    def _vector(self, text: str) -> list[float]:
+        vec = [0.0] * self.dim
+        for feat in _lex_features(text):
+            digest = hashlib.md5(feat.encode('utf-8')).digest()
+            idx = int.from_bytes(digest[:4], 'big') % self.dim
+            vec[idx] += 1.0 if digest[4] % 2 else -1.0
+        norm = math.sqrt(sum(v * v for v in vec))
+        return [v / norm for v in vec] if norm else vec
+
+
+@dataclass
+class DashScopeEmbedder:
+    '''真实 embedding：DashScope（OpenAI 兼容模式）embeddings。密钥只从 .env 读。
+
+    注意：本机无外网凭据，这条真实路径未端到端验证，参数以后续实测为准。
+    '''
+
+    model: str = 'text-embedding-v3'
+    dim: int = 1024
+    name: str = 'dashscope-text-embedding-v3'
+    api_key: str = ''
+    base_url: str = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+
+    def __post_init__(self) -> None:
+        if not self.api_key:
+            from chat_with_llm import load_env
+
+            self.api_key = (load_env().get('DASHSCOPE_API_KEY') or '').strip()
+        if not self.api_key:
+            raise RuntimeError('缺少 DASHSCOPE_API_KEY：请写入 .env 后再启用真实 embedding')
+
+    def embed(self, texts: list[str], kind: str = 'document') -> list[list[float]]:
+        '''远程向量化；HTTP 异常或返回条数不符都抛 RuntimeError，由调用方决定降级。'''
+        import httpx
+
+        if not texts:
+            return []
+        payload = {'model': self.model, 'input': texts, 'dimensions': self.dim,
+                   'text_type': 'query' if kind == 'query' else 'document'}
+        resp = httpx.post(self.base_url + '/embeddings',
+                          headers={'Authorization': 'Bearer ' + self.api_key},
+                          json=payload, timeout=45)
+        if resp.status_code >= 400:
+            raise RuntimeError('embedding 请求失败 HTTP ' + str(resp.status_code))
+        rows = sorted(resp.json().get('data') or [], key=lambda r: r.get('index', 0))
+        vectors = [row.get('embedding') or [] for row in rows]
+        if len(vectors) != len(texts):
+            raise RuntimeError('embedding 返回条数与输入不一致')
+        return vectors
+
+
+def resolve_embedder(mode: str = 'auto') -> tuple[Any, str]:
+    '''选向量化器，返回 (实例, 说明)。offline 离线；dashscope 缺密钥抛错；auto 有密钥走真实。'''
+    if mode == 'offline':
+        return HashingEmbedder(), '离线哈希向量（无外网依赖）'
+    if mode == 'dashscope':
+        return DashScopeEmbedder(), 'DashScope 真实 embedding'
+    if mode != 'auto':
+        raise ValueError('未知 embedding 模式：' + str(mode))
+    try:
+        return DashScopeEmbedder(), 'auto 命中 DashScope 真实 embedding'
+    except RuntimeError as exc:
+        return HashingEmbedder(), 'auto 降级离线哈希向量（' + str(exc) + '）'
+
+
+# ---------------------------------------------------------------------------
+# 三、向量库与召回
+# ---------------------------------------------------------------------------
+@dataclass
+class Hit:
+    '''一条检索结果：命中的块 + 得分。'''
+
+    chunk: Chunk
+    score: float
+
+
+class VectorStore:
+    '''最小向量库：列表 + 暴力余弦检索。小规模知识库够用；换 Chroma / FAISS 只改本类。'''
+
+    def __init__(self, dim: Optional[int] = None) -> None:
+        self.dim = dim
+        self._items: list[tuple[Chunk, list[float]]] = []
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def add(self, chunks: list[Chunk], vectors: list[list[float]]) -> None:
+        '''批量入库，校验条数与维度一致。'''
+        if len(chunks) != len(vectors):
+            raise ValueError('块数 ' + str(len(chunks)) + ' 与向量数 ' + str(len(vectors)) + ' 不一致')
+        for vec in vectors:
+            if self.dim is None:
+                self.dim = len(vec)
+            if len(vec) != self.dim:
+                raise ValueError('向量维度不一致：期望 ' + str(self.dim) + '，实际 ' + str(len(vec)))
+        for chunk, vec in zip(chunks, vectors):
+            self._items.append((chunk, [float(v) for v in vec]))
+
+    def search(self, query_vector: list[float], top_k: int = 6) -> list[Hit]:
+        '''余弦打分降序取前 top_k；空库或空向量返回空列表。'''
+        if not self._items or not query_vector:
+            return []
+        q_norm = math.sqrt(sum(v * v for v in query_vector)) or 1.0
+        scored = []
+        for chunk, vec in self._items:
+            dot = sum(a * b for a, b in zip(vec, query_vector))
+            scored.append(Hit(chunk, round(dot / q_norm, 6)))
+        scored.sort(key=lambda h: (-h.score, h.chunk.chunk_id))
+        return scored[:max(1, int(top_k))]
+
+    def save(self, path: Path | str = DEFAULT_INDEX_PATH) -> Path:
+        '''块与向量落成 JSON（可读、可 diff）。'''
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {'dim': self.dim, 'items': [
+            {'chunk_id': c.chunk_id, 'doc_id': c.doc_id, 'index': c.index,
+             'text': c.text, 'meta': c.meta, 'vector': v} for c, v in self._items]}
+        target.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+        return target
+
+    @classmethod
+    def load(cls, path: Path | str = DEFAULT_INDEX_PATH) -> 'VectorStore':
+        '''读回 save 出来的 JSON 索引。'''
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+        store = cls(data.get('dim'))
+        for item in data.get('items') or []:
+            store._items.append((Chunk(item['chunk_id'], item['doc_id'], int(item.get('index', 0)),
+                                       item['text'], item.get('meta') or {}),
+                                [float(v) for v in item.get('vector') or []]))
+        return store
+
+
+# ---------------------------------------------------------------------------
+# 四、重排与拼接
+# ---------------------------------------------------------------------------
+def _coverage(query: str, text: str) -> float:
+    '''查询词面特征被文本覆盖的比例（0~1），作重排的字面项。'''
+    q = set(_lex_features(query))
+    if not q:
+        return 0.0
+    return len(q & set(_lex_features(text))) / float(len(q))
+
+
+def rerank(query: str, hits: list[Hit], top_n: int = 3, alpha: float = 0.6) -> list[Hit]:
+    '''score = alpha * 向量余弦 + (1 - alpha) * 查询覆盖度。
+
+    alpha 调大更信向量（同义改写类问题），调小更信字面（型号、价格、专有名词类问题）。
+
+    Raises:
+        ValueError: alpha 超出 [0, 1]。
+    '''
+    if alpha < 0 or alpha > 1:
+        raise ValueError('alpha 需在 0~1 之间')
+    scored = [Hit(h.chunk, round(alpha * h.score + (1 - alpha) * _coverage(query, h.chunk.text), 6))
+              for h in hits]
+    scored.sort(key=lambda h: (-h.score, h.chunk.chunk_id))
+    return scored[:max(1, int(top_n))]
+
+
+def build_context(hits: list[Hit], max_chars: int = 600) -> tuple[str, list[dict[str, Any]]]:
+    '''把重排后的块拼成带来源标注的上下文，总长不超过 max_chars；返回 (上下文, 引用列表)。'''
+    blocks: list[str] = []
+    citations: list[dict[str, Any]] = []
+    used = 0
+    for i, hit in enumerate(hits, 1):
+        tag = '[' + str(i) + '] ' + hit.chunk.chunk_id
+        sep = 2 if blocks else 0
+        budget = max_chars - used - len(tag) - sep - 1
+        if budget <= 30:
+            break
+        body = hit.chunk.text
+        if len(body) > budget:
+            body = body[:budget].rstrip() + '...'
+        blocks.append(tag + NL + body)
+        citations.append({'id': i, 'chunk_id': hit.chunk.chunk_id,
+                          'doc_id': hit.chunk.doc_id, 'score': hit.score})
+        used += len(tag) + len(body) + sep + 1
+    return (NL + NL).join(blocks), citations
+
+
+# ---------------------------------------------------------------------------
+# 五、索引与问答
+# ---------------------------------------------------------------------------
+@dataclass
+class RagIndex:
+    '''知识库索引：向量化器 + 向量库 + 各文档块数统计 + 备注。'''
+
+    embedder: Any
+    store: VectorStore
+    docs: dict[str, int] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RagAnswer:
+    '''一次 RAG 问答的完整结果，便于断言与调试。'''
+
+    query: str
+    answer: str
+    context: str
+    citations: list[dict[str, Any]]
+    retrieved: list[Hit]
+    reranked: list[Hit]
+    embedder: str
+    notes: str = ''
+
+
+def build_index(documents: dict[str, str], embedder: Any = None, chunk_size: int = 180,
+                overlap: int = 60, index_path: Optional[Path | str] = None) -> RagIndex:
+    '''切分 + 向量化 + 建库；embedder 为 None 时用离线 HashingEmbedder，给 index_path 则落盘。'''
+    emb = embedder or HashingEmbedder()
+    chunks: list[Chunk] = []
+    docs: dict[str, int] = {}
+    for doc_id, text in documents.items():
+        doc_chunks = chunk_text(text, chunk_size=chunk_size, overlap=overlap, doc_id=doc_id)
+        docs[doc_id] = len(doc_chunks)
+        chunks.extend(doc_chunks)
+    store = VectorStore()
+    if chunks:
+        store.add(chunks, emb.embed([c.text for c in chunks], 'document'))
+    index = RagIndex(emb, store, docs)
+    if index_path:
+        store.save(index_path)
+    return index
+
+
+def retrieve(index: RagIndex, query: str, top_k: int = 6, top_n: int = 3,
+             alpha: float = 0.6) -> tuple[list[Hit], list[Hit]]:
+    '''召回 + 重排，返回 (原始候选, 重排后保留项)。'''
+    q = (query or '').strip()
+    if not q or len(index.store) == 0:
+        return [], []
+    raw = index.store.search(index.embedder.embed([q], 'query')[0], top_k=top_k)
+    return raw, rerank(q, raw, top_n=top_n, alpha=alpha)
+
+
+def _default_llm(messages: list[dict[str, str]]) -> str:
+    '''默认 LLM：调既有 LLM 层；函数内懒加载，import 本模块不读 .env。'''
+    from chat_with_llm import chat_completion
+
+    return chat_completion(messages, temperature=0.2)
+
+
+RAG_SYSTEM_PROMPT = ('你是产品知识库问答助手。只依据【检索资料】回答，资料里没写的内容'
+                     '明确回答“资料里没有相关信息”，不要编造；回答末尾用 [编号] 标注引用来源。')
+
+
+def answer_with_rag(index: RagIndex, query: str, llm: Optional[LlmFn] = None, top_k: int = 6,
+                    top_n: int = 3, max_chars: int = 600) -> RagAnswer:
+    '''召回 → 重排 → 拼接 → 交给 LLM；空召回直接兜底不调 LLM，LLM 异常回可读话术。'''
+    q = (query or '').strip()
+    raw, hits = retrieve(index, q, top_k=top_k, top_n=top_n)
+    context, citations = build_context(hits, max_chars=max_chars)
+    if not hits:
+        return RagAnswer(q, '未检索到相关资料，无法回答该问题。', '', [], raw, [],
+                         index.embedder.name, '空召回：未调用 LLM，避免无依据编造')
+
+    call_llm = llm or _default_llm
+    messages = [
+        {'role': 'system', 'content': RAG_SYSTEM_PROMPT},
+        {'role': 'user', 'content': '【检索资料】' + NL + context + NL + NL + '【问题】' + q},
+    ]
+    try:
+        answer = (call_llm(messages) or '').strip()
+    except Exception as exc:  # noqa: BLE001 - 兜底成可读话术，不打断调用方
+        answer = '【LLM 暂时不可用】' + type(exc).__name__ + '；以下为检索到的原始资料：' + NL + context
+    if not answer:
+        answer = '【空回复】模型未返回内容；以下为检索到的原始资料：' + NL + context
+    return RagAnswer(q, answer, context, citations, raw, hits, index.embedder.name)
+
+
+# ---------------------------------------------------------------------------
+# 六、文档载入（含 PDF）
+# ---------------------------------------------------------------------------
+def load_document(path: Path | str) -> str:
+    '''读取知识库文档：.md / .txt 直读；.pdf 走可选 pypdf。
+
+    Raises:
+        FileNotFoundError: 文件不存在。
+        ValueError: 后缀不受支持。
+        RuntimeError: 解析 PDF 但未安装 pypdf。
+    '''
+    target = Path(path)
+    if not target.exists():
+        raise FileNotFoundError('文件不存在：' + str(target))
+    suffix = target.suffix.lower()
+    if suffix in ('.md', '.txt'):
+        return target.read_text(encoding='utf-8')
+    if suffix == '.pdf':
+        try:
+            from pypdf import PdfReader
+        except ImportError as exc:
+            alt = target.with_suffix('.md')
+            hint = '；同目录有 ' + alt.name + '，可改用该文本语料' if alt.exists() else ''
+            raise RuntimeError('未安装 pypdf，无法解析 PDF：' + str(target) + hint) from exc
+        reader = PdfReader(str(target))
+        return NL.join((page.extract_text() or '') for page in reader.pages)
+    raise ValueError('不支持的文档类型：' + suffix)
+
+
+def load_knowledge_base(directory: Path | str = KNOWLEDGE_DIR) -> tuple[dict[str, str], list[str]]:
+    '''批量载入知识库目录，单文件失败只记录不中断；返回 (文档字典, 跳过说明)。'''
+    docs: dict[str, str] = {}
+    skipped: list[str] = []
+    for path in sorted(Path(directory).glob('*')):
+        if path.suffix.lower() not in _DOC_SUFFIXES:
+            continue
+        try:
+            docs[path.name] = load_document(path)
+        except Exception as exc:  # noqa: BLE001 - 单文件失败不影响其余
+            skipped.append(path.name + ' → ' + str(exc))
+    return docs, skipped
+
+
+# ---------------------------------------------------------------------------
+# 七、入口
+# ---------------------------------------------------------------------------
+def ask_cli(question: str) -> int:
+    '''真实路径入口：载入知识库目录建库后回答一个问题，打印命中块与答案。'''
+    docs, skipped = load_knowledge_base()
+    for item in skipped:
+        print('跳过：' + item)
+    index = build_index(docs)
+    print('知识库：' + str(len(docs)) + ' 篇 / ' + str(len(index.store)) + ' 块 / ' + index.embedder.name)
+    result = answer_with_rag(index, question)
+    for hit in result.reranked:
+        print('命中 ' + hit.chunk.chunk_id + ' score=' + str(hit.score))
+    print('--- 回答 ---')
+    print(result.answer)
+    return 0
+
+
+def main() -> int:
+    print('=== RAG 检索链路离线自测（切分 → 建库 → 召回 → 重排 → 拼接 → 问答）===')
+    guide = load_document(KNOWLEDGE_DIR / 'agent-guide.md')
+    catalog = load_document(KNOWLEDGE_DIR / 'product-catalog.md')
+
+    # 1 切分：块数、序号连续、正文长度受限、重叠生效、标题补全
+    chunks = chunk_text(guide, chunk_size=180, overlap=60, doc_id='agent-guide')
+    plain = chunk_text(guide, chunk_size=180, overlap=0, doc_id='agent-guide')
+    assert chunks, '切分不应为空'
+    assert [c.index for c in chunks] == list(range(len(chunks))), '块序号应从 0 连续'
+    assert all(c.chunk_id == 'agent-guide#' + str(i) for i, c in enumerate(chunks)), 'chunk_id 应为 文档#序号'
+    assert max(c.meta['chars'] for c in chunks) <= 180, '单块正文不应超过 chunk_size'
+    assert sum(len(c.text) for c in chunks) > len(_normalize(guide)), '有重叠时总字数应超过原文'
+    assert sum(c.meta['chars'] for c in plain) <= len(_normalize(guide)), '无重叠时正文总字数不应超过原文'
+    assert any(c.meta['heading'] for c in chunks), '跨小节的块应带所属小节标题'
+    print('[1] 切分 ' + str(len(chunks)) + ' 块（无重叠 ' + str(len(plain)) + ' 块），正文上限 180，重叠与标题补全生效')
+
+    # 2 建库 + 维度校验 + 空库检索
+    documents = {'agent-guide.md': guide, 'product-catalog.md': catalog}
+    index = build_index(documents)
+    assert index.embedder.dim == 256, '默认离线向量应为 256 维'
+    assert len(index.store) == len(chunks) + len(chunk_text(catalog, doc_id='product-catalog.md')), '入库条数应等于各文档块数之和'
+    broken = VectorStore()
+    one = chunk_text('甲乙丙', doc_id='t')[:1]
+    broken.add(one, [[0.1, 0.2]])
+    try:
+        broken.add(one, [[0.1, 0.2, 0.3]])
+        raise AssertionError('维度不一致应抛 ValueError')
+    except ValueError:
+        pass
+    assert VectorStore().search([0.1, 0.2]) == [], '空库检索应返回空列表'
+    print('[2] 建库 ' + str(len(index.store)) + ' 条 / 维度 ' + str(index.store.dim) + '，维度校验与空库检索已拦截')
+
+    # 3 召回：语义最近块落在记忆章节
+    raw, hits = retrieve(index, '短期记忆和长期记忆有什么区别', top_k=6, top_n=3)
+    assert hits, '应召回到块'
+    assert '短期记忆' in hits[0].chunk.text, 'top1 应落在记忆章节'
+    print('[3] 召回候选 ' + str(len(raw)) + ' 条，top1=' + hits[0].chunk.chunk_id + ' score=' + str(hits[0].score))
+
+    # 4 重排：字面覆盖能把「向量近但跑题」压下去
+    off = Hit(Chunk('off#0', 'off', 0, '向量很近但完全跑题的一段'), 0.90)
+    on = Hit(Chunk('on#0', 'on', 0, '机械键盘 K87 用于办公打字'), 0.45)
+    q_calc = '机械键盘 办公'
+    assert rerank(q_calc, [off, on], top_n=2, alpha=0.6)[0].chunk.chunk_id == 'on#0', '覆盖度加权应让精确块上浮'
+    assert rerank(q_calc, [off, on], top_n=2, alpha=1.0)[0].chunk.chunk_id == 'off#0', 'alpha=1 时只看向量分'
+    print('[4] 重排生效：alpha=0.6 → on#0 置顶；alpha=1 → 纯向量 off#0 置顶')
+
+    # 5 拼接：来源标注 + 预算裁剪
+    context, citations = build_context(hits, max_chars=200)
+    assert context.startswith('[1]'), '拼接应带 [编号] 来源标注'
+    assert len(context) <= 200, '拼接总长不应超过 max_chars'
+    assert citations and citations[0]['id'] == 1, '引用列表应与编号对应'
+    print('[5] 拼接 ' + str(len(context)) + ' 字符（预算 200），引用 ' + str(len(citations)) + ' 条')
+
+    # 6 端到端：假 LLM 收到检索资料，答案与引用回填
+    seen: dict[str, Any] = {}
+
+    def fake_llm(messages: list[dict[str, str]]) -> str:
+        seen['messages'] = messages
+        return '机械键盘 K87 87 键紧凑布局，适合办公打字 [1]'
+
+    answer = answer_with_rag(index, '哪款键盘适合办公', llm=fake_llm, max_chars=400)
+    assert seen.get('messages'), '应调用 LLM'
+    assert '只依据' in seen['messages'][0]['content'], 'system 提示应约束只依据资料'
+    assert '[1]' in seen['messages'][1]['content'], 'user 提示应含带编号的检索资料'
+    assert any('键盘' in h.chunk.text for h in answer.reranked), '应命中键盘相关块'
+    assert answer.citations and answer.answer.startswith('机械键盘'), '答案与引用应回填'
+    print('[6] 端到端：上下文 ' + str(len(answer.context)) + ' 字符，引用 ' + str(len(answer.citations)) + ' 条，答案已回填')
+
+    # 7 空召回兜底：不调 LLM、不编造
+    calls = {'n': 0}
+
+    def should_not_call(messages: list[dict[str, str]]) -> str:
+        calls['n'] += 1
+        return '不应被调用'
+
+    blank = answer_with_rag(build_index({}), '键盘多少钱', llm=should_not_call)
+    assert calls['n'] == 0, '空召回不应调用 LLM'
+    assert '未检索到' in blank.answer, '空召回应给明确兜底话术'
+    print('[7] 空召回兜底：LLM 调用 0 次，回答「未检索到相关资料」')
+
+    # 8 索引持久化往返
+    tmp_index = Path('/tmp/rag_index_selftest.json')
+    index.store.save(tmp_index)
+    reloaded = VectorStore.load(tmp_index)
+    assert len(reloaded) == len(index.store), '落盘往返条数应一致'
+    assert reloaded.dim == index.store.dim, '落盘往返维度应一致'
+    query_vec = index.embedder.embed(['短期记忆'], 'query')[0]
+    assert reloaded.search(query_vec, 1)[0].chunk.chunk_id == index.store.search(query_vec, 1)[0].chunk.chunk_id, '往返后检索结果应一致'
+    print('[8] 索引持久化：JSON 往返 ' + str(len(reloaded)) + ' 条一致')
+
+    # 9 文档载入：md 可读、缺失抛 FileNotFoundError、缺 pypdf 抛 RuntimeError
+    assert 'Agent' in guide and '机械键盘' in catalog, '两份语料应读到正文'
+    try:
+        load_document(KNOWLEDGE_DIR / 'not-exist.pdf')
+        raise AssertionError('不存在的文件应抛 FileNotFoundError')
+    except FileNotFoundError:
+        pass
+    dummy_pdf = Path('/tmp/rag_dummy_selftest.pdf')
+    dummy_pdf.write_bytes(b'%PDF-1.4 dummy')
+    try:
+        load_document(dummy_pdf)
+        raise AssertionError('未装 pypdf 时应抛 RuntimeError')
+    except RuntimeError as exc:
+        assert 'pypdf' in str(exc), 'RuntimeError 应提示缺 pypdf'
+    print('[9] 文档载入：md/txt 直读，缺失与 PDF 解析失败均给出明确异常')
+
+    # 10 Embedder 选择：离线可用、dashscope 缺密钥报错
+    offline, note = resolve_embedder('offline')
+    assert isinstance(offline, HashingEmbedder) and '离线' in note, 'offline 模式应返回离线向量化器'
+    try:
+        resolve_embedder('dashscope')
+        raise AssertionError('无密钥时应抛 RuntimeError')
+    except RuntimeError as exc:
+        assert 'DASHSCOPE_API_KEY' in str(exc), '缺密钥提示应指明 DASHSCOPE_API_KEY'
+    print('[10] Embedder 选择：offline 可用；dashscope 缺密钥已明确报错')
+
+    print('=== RAG 自测通过：切分 + 建库 + 召回 + 重排 + 拼接 + 端到端问答 + 空召回兜底 ===')
+    return 0
+
+
+if __name__ == '__main__':
+    if len(sys.argv) > 2 and sys.argv[1] == '--ask':
+        raise SystemExit(ask_cli(' '.join(sys.argv[2:])))
+    raise SystemExit(main())
