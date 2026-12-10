@@ -20,7 +20,7 @@
 | 计划里的组件 | 本轮实现 | 理由 |
 |---|---|---|
 | Chroma / FAISS | `VectorStore`（列表 + 暴力余弦，`add/search/save/load` 四动作） | 只有 22 块，暴力检索毫秒级；接口同形，换真库只改这一个类 |
-| 文本 embedding 模型 | `HashingEmbedder`（离线）+ `DashScopeEmbedder`（真实路径） | 离线路径不依赖网络，真实路径密钥只从 `.env` 读，可无缝切换 |
+| 文本 embedding 模型 | `HashingEmbedder`（离线）+ `DashScopeEmbedder`（真实路径） | 离线路径不依赖网络；真实路径密钥只从 `.env` 读，可无缝切换。**实测兼容模式单次最多 10 条输入，超出报 HTTP 400，故内部按 `max_batch=10` 分批** |
 | PDF 解析 | `load_document` + 可选 `pypdf` | 缺库时抛 `RuntimeError` 并提示改用同名 `.md`，不静默失败 |
 | 重排 reranker | 向量分 + 查询词覆盖度加权（`alpha=0.6`） | 无交叉编码器可用，先用廉价字面覆盖度纠正「向量近但答非所问」 |
 
@@ -59,17 +59,21 @@
 | 7 | 空召回不调 LLM、回明确兜底话术 | LLM 调用 0 次 |
 | 8 | 索引 JSON 往返条数/维度/检索结果一致 | 22 条一致 |
 | 9 | md 直读；缺失抛 `FileNotFoundError`；缺 `pypdf` 抛 `RuntimeError` | 均如预期 |
-| 10 | `offline` 返回哈希向量；`dashscope` 缺密钥明确报错 | 均如预期 |
+| 10 | `offline` 返回哈希向量；`dashscope` 有密钥返回真实实例、无密钥抛错（按环境二选一） | 云主机无密钥 → 报错提示 `DASHSCOPE_API_KEY`；本机有密钥 → 返回 `text-embedding-v3` |
 
-真实路径另跑了一次 `python rag_retriever.py --ask 哪款键盘适合办公打字`：
-建库 22 块、召回命中 `product-catalog.md#1`（机械键盘 K87 小节），
-但 **LLM 调用抛 RuntimeError → 回「LLM 暂时不可用 + 原始检索资料」**。
-说明：本机 `.env` 是空键占位、无外网凭据，真实生成路径**未端到端验证**，只有兜底生效这一段被实测。
+### 真实路径实测（Windows 本机，`.env` 有有效密钥）
+
+- 真实 embedding：`resolve_embedder('dashscope')` + `build_index` 建 22 块，
+  **1024 维向量正常返回**；单次 22 条时首次报 HTTP 400，改为每批 10 条后通过。
+- 真实 LLM 端到端：问「哪款键盘适合办公打字，多少钱」，命中 `product-catalog.md#1/#2/#3`，
+  答案「适合办公打字的键盘是机械键盘 K87，售价 ¥329.00 [1]」，引用 3 条。
+- 云主机（无密钥）侧同一调用仍走兜底：「LLM 暂时不可用 + 原始检索资料」，兜底逻辑被实测。
 
 ## 五、遗留与下一节点
 
-- 真实 embedding（DashScope `text-embedding-v3`）与真实 LLM 生成均**未端到端验证**，接口参数待实测校准。
-- PDF 解析路径未验证（无 `pypdf`、无真实 PDF 语料）；现有语料是 `agent-guide.md` + 新增 `product-catalog.md`。
+- PDF 解析路径未验证（本机与云主机都没有 `pypdf`、也没有真实 PDF 语料）；现有语料是
+  `agent-guide.md` + 新增 `product-catalog.md`。装 `pypdf` 后需再补一次 PDF 实测。
+- 真实路径已验证但**只跑过单条查询**：批量入库已通、异常重试与限流退避未做（一批失败整轮抛错）。
 - 重排是启发式，不是交叉编码器；没有 MMR 去冗余，top_n 里仍可能有两块内容高度重复。
 - 向量库是暴力检索，语料上到几千块需要换真库或加 HNSW。
 - 知识库索引目前每次重建；`save/load` 已具备，但还没做增量入库（新增文档不必重算全部向量）。

@@ -163,12 +163,14 @@ class HashingEmbedder:
 class DashScopeEmbedder:
     '''真实 embedding：DashScope（OpenAI 兼容模式）embeddings。密钥只从 .env 读。
 
-    注意：本机无外网凭据，这条真实路径未端到端验证，参数以后续实测为准。
+    实测要点（2026-12-10 本机验证）：单次请求最多 10 条输入，超出返回 HTTP 400，
+    因此 embed 内部按 max_batch 分批；dimensions=1024 与 text_type 均被接受。
     '''
 
     model: str = 'text-embedding-v3'
     dim: int = 1024
     name: str = 'dashscope-text-embedding-v3'
+    max_batch: int = 10
     api_key: str = ''
     base_url: str = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
 
@@ -181,23 +183,28 @@ class DashScopeEmbedder:
             raise RuntimeError('缺少 DASHSCOPE_API_KEY：请写入 .env 后再启用真实 embedding')
 
     def embed(self, texts: list[str], kind: str = 'document') -> list[list[float]]:
-        '''远程向量化；HTTP 异常或返回条数不符都抛 RuntimeError，由调用方决定降级。'''
+        '''远程向量化；按批切分（兼容模式单次最多 10 条），异常或条数不符抛 RuntimeError。'''
         import httpx
 
         if not texts:
             return []
-        payload = {'model': self.model, 'input': texts, 'dimensions': self.dim,
-                   'text_type': 'query' if kind == 'query' else 'document'}
-        resp = httpx.post(self.base_url + '/embeddings',
-                          headers={'Authorization': 'Bearer ' + self.api_key},
-                          json=payload, timeout=45)
-        if resp.status_code >= 400:
-            raise RuntimeError('embedding 请求失败 HTTP ' + str(resp.status_code))
-        rows = sorted(resp.json().get('data') or [], key=lambda r: r.get('index', 0))
-        vectors = [row.get('embedding') or [] for row in rows]
-        if len(vectors) != len(texts):
-            raise RuntimeError('embedding 返回条数与输入不一致')
-        return vectors
+        out: list[list[float]] = []
+        text_type = 'query' if kind == 'query' else 'document'
+        for i in range(0, len(texts), self.max_batch):
+            batch = texts[i:i + self.max_batch]
+            payload = {'model': self.model, 'input': batch, 'dimensions': self.dim,
+                       'text_type': text_type}
+            resp = httpx.post(self.base_url + '/embeddings',
+                              headers={'Authorization': 'Bearer ' + self.api_key},
+                              json=payload, timeout=45)
+            if resp.status_code >= 400:
+                raise RuntimeError('embedding 请求失败 HTTP ' + str(resp.status_code))
+            rows = sorted(resp.json().get('data') or [], key=lambda r: r.get('index', 0))
+            vectors = [row.get('embedding') or [] for row in rows]
+            if len(vectors) != len(batch):
+                raise RuntimeError('embedding 返回条数与输入不一致')
+            out.extend(vectors)
+        return out
 
 
 def resolve_embedder(mode: str = 'auto') -> tuple[Any, str]:
@@ -588,15 +595,17 @@ def main() -> int:
         assert 'pypdf' in str(exc), 'RuntimeError 应提示缺 pypdf'
     print('[9] 文档载入：md/txt 直读，缺失与 PDF 解析失败均给出明确异常')
 
-    # 10 Embedder 选择：离线可用、dashscope 缺密钥报错
+    # 10 Embedder 选择：offline 恒定可用；dashscope 按 .env 有无密钥二选一（有则返回实例，无则报错）
     offline, note = resolve_embedder('offline')
     assert isinstance(offline, HashingEmbedder) and '离线' in note, 'offline 模式应返回离线向量化器'
     try:
-        resolve_embedder('dashscope')
-        raise AssertionError('无密钥时应抛 RuntimeError')
+        dash, dash_note = resolve_embedder('dashscope')
+        assert isinstance(dash, DashScopeEmbedder), 'dashscope 模式应返回 DashScopeEmbedder'
+        dash_state = '有密钥，返回真实 embedding：' + dash.model
     except RuntimeError as exc:
         assert 'DASHSCOPE_API_KEY' in str(exc), '缺密钥提示应指明 DASHSCOPE_API_KEY'
-    print('[10] Embedder 选择：offline 可用；dashscope 缺密钥已明确报错')
+        dash_state = '无密钥，按要求抛 RuntimeError'
+    print('[10] Embedder 选择：offline 可用；dashscope ' + dash_state)
 
     print('=== RAG 自测通过：切分 + 建库 + 召回 + 重排 + 拼接 + 端到端问答 + 空召回兜底 ===')
     return 0
