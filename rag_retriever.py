@@ -13,8 +13,9 @@ Embedding→召回→重排→拼接 → 接入产品知识库」。周三时间
   4. 拼接：按字符预算裁剪，带 [编号] 来源标注，进 system/user 提示交给 LLM 生成。
 
 约定（沿用仓库既有风格）：LLM 与 Embedder 可注入；默认 LLM 懒加载不读 .env；
-空库 / 空召回不调 LLM，异常一律兜成可读话术；不引入 chromadb / faiss / numpy / pypdf
-（venv 均未安装），PDF 走可选 pypdf，缺失时抛 RuntimeError 并提示改用同名 .md。
+空库 / 空召回不调 LLM，异常一律兜成可读话术；不引入 chromadb / faiss / numpy
+（venv 均未安装），PDF 走可选 pypdf（2026-12-14 起云主机已装 7.3.1），缺失时抛
+RuntimeError 并提示改用同名 .md；PDF 文本层的康熙部首在载入时归一化回汉字。
 
 离线自测：python rag_retriever.py
 真实问答：python rag_retriever.py --ask 哪款键盘适合办公
@@ -23,10 +24,12 @@ Embedding→召回→重排→拼接 → 接入产品知识库」。周三时间
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import math
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -43,6 +46,12 @@ _CJK_RE = re.compile('[' + _CJK_LO + '-' + _CJK_HI + ']')
 _BREAK_RE = re.compile('[。！？；' + NL + ']+')
 _HEADING_RE = re.compile('^#{1,6} .+$', re.M)
 _DOC_SUFFIXES = ('.md', '.txt', '.pdf')
+#: 自测基线语料：固定的两份 Markdown。自测刻意不做目录扫描——否则 data/knowledge/ 里
+#: 多一个文件就会把已量化的断言掀翻（2026-12-14 加 PDF 语料时踩到过）。
+CORE_DOCS = ('agent-guide.md', 'product-catalog.md')
+# 康熙部首（U+2F00–U+2FDF）与 CJK 部首补充（U+2E80–U+2EFF）：字库里这两个区段的字形
+# 和对应汉字共用轮廓，浏览器打印中文 PDF 时文本层会落成部首码位（支→⽀、手→⼿）。
+_CJK_RADICAL_RE = re.compile('[\\u2e80-\\u2fdf]')
 
 LlmFn = Callable[[list[dict[str, str]]], str]
 
@@ -430,8 +439,20 @@ def answer_with_rag(index: RagIndex, query: str, llm: Optional[LlmFn] = None, to
 # ---------------------------------------------------------------------------
 # 六、文档载入（含 PDF）
 # ---------------------------------------------------------------------------
+def _normalize_pdf_text(text: str) -> str:
+    '''把 PDF 文本层里的康熙部首还原成对应汉字，其余字符一律不动。
+
+    不做整段 NFKC：NFKC 会顺带把全角标点改成半角，切块断句规则和已量化的基线都会跟着漂，
+    而这里只需要修部首这一件事。实测（2026-12-14，chromium 打印 2 页中文 PDF）
+    未处理时 1238 个字符里有 109 个部首字符，处理后再无残留。
+    '''
+    if not text:
+        return text
+    return _CJK_RADICAL_RE.sub(lambda m: unicodedata.normalize('NFKC', m.group()), text)
+
+
 def load_document(path: Path | str) -> str:
-    '''读取知识库文档：.md / .txt 直读；.pdf 走可选 pypdf。
+    '''读取知识库文档：.md / .txt 直读；.pdf 走可选 pypdf，并把文本层的康熙部首归一化回汉字。
 
     Raises:
         FileNotFoundError: 文件不存在。
@@ -452,8 +473,14 @@ def load_document(path: Path | str) -> str:
             hint = '；同目录有 ' + alt.name + '，可改用该文本语料' if alt.exists() else ''
             raise RuntimeError('未安装 pypdf，无法解析 PDF：' + str(target) + hint) from exc
         reader = PdfReader(str(target))
-        return NL.join((page.extract_text() or '') for page in reader.pages)
+        raw = NL.join((page.extract_text() or '') for page in reader.pages)
+        return _normalize_pdf_text(raw)
     raise ValueError('不支持的文档类型：' + suffix)
+
+
+def load_core_docs() -> dict[str, str]:
+    '''按 CORE_DOCS 显式载入自测基线语料；缺文件直接抛，不静默跳过。'''
+    return {name: load_document(KNOWLEDGE_DIR / name) for name in CORE_DOCS}
 
 
 def load_knowledge_base(directory: Path | str = KNOWLEDGE_DIR) -> tuple[dict[str, str], list[str]]:
@@ -579,7 +606,7 @@ def main() -> int:
     assert reloaded.search(query_vec, 1)[0].chunk.chunk_id == index.store.search(query_vec, 1)[0].chunk.chunk_id, '往返后检索结果应一致'
     print('[8] 索引持久化：JSON 往返 ' + str(len(reloaded)) + ' 条一致')
 
-    # 9 文档载入：md 可读、缺失抛 FileNotFoundError、缺 pypdf 抛 RuntimeError
+    # 9 文档载入：md 可读、缺失抛 FileNotFoundError；PDF 分装了 pypdf 与没装两条路径
     assert 'Agent' in guide and '机械键盘' in catalog, '两份语料应读到正文'
     try:
         load_document(KNOWLEDGE_DIR / 'not-exist.pdf')
@@ -588,12 +615,31 @@ def main() -> int:
         pass
     dummy_pdf = Path('/tmp/rag_dummy_selftest.pdf')
     dummy_pdf.write_bytes(b'%PDF-1.4 dummy')
-    try:
-        load_document(dummy_pdf)
-        raise AssertionError('未装 pypdf 时应抛 RuntimeError')
-    except RuntimeError as exc:
-        assert 'pypdf' in str(exc), 'RuntimeError 应提示缺 pypdf'
-    print('[9] 文档载入：md/txt 直读，缺失与 PDF 解析失败均给出明确异常')
+    if importlib.util.find_spec('pypdf') is not None:
+        try:
+            load_document(dummy_pdf)
+        except RuntimeError as exc:
+            raise AssertionError('装了 pypdf 却报「未安装」：' + str(exc))
+        except Exception as exc:  # noqa: BLE001 - 坏文件的具体异常类型由 pypdf 决定
+            assert not isinstance(exc, FileNotFoundError), '坏 PDF 不应抛 FileNotFoundError'
+        else:
+            raise AssertionError('损坏的 PDF 应抛异常，不该静默返回')
+        real_pdf = KNOWLEDGE_DIR / 'after-sales-handbook.pdf'
+        if real_pdf.exists():
+            pdf_text = load_document(real_pdf)
+            assert '支架' in pdf_text and '质保' in pdf_text, 'PDF 语料应提取出可用中文'
+            assert not _CJK_RADICAL_RE.search(pdf_text), 'PDF 文本层不应残留康熙部首'
+            pdf_state = '真实 PDF ' + str(len(pdf_text)) + ' 字符、部首已归一化'
+        else:
+            pdf_state = '样本 PDF 未生成（先跑 scripts/make_pdf_corpus.py）'
+        print('[9] 文档载入：md/txt 直读，缺失与坏 PDF 均抛出异常；' + pdf_state)
+    else:
+        try:
+            load_document(dummy_pdf)
+            raise AssertionError('未装 pypdf 时应抛 RuntimeError')
+        except RuntimeError as exc:
+            assert 'pypdf' in str(exc), 'RuntimeError 应提示缺 pypdf'
+        print('[9] 文档载入：md/txt 直读；未装 pypdf 时坏 PDF 抛 RuntimeError')
 
     # 10 Embedder 选择：offline 恒定可用；dashscope 按 .env 有无密钥二选一（有则返回实例，无则报错）
     offline, note = resolve_embedder('offline')
