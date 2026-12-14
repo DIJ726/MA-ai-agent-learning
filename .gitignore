@@ -5,3 +5,5 @@ __pycache__/
 *.pyc
 # SQLite 本地示例库（首次运行自动建表 + 种子，不入库）
 data/*.db
+# PDF 语料是生成物：源在 docs/corpus/*.md，跑 scripts/make_pdf_corpus.py 重建
+data/knowledge/*.pdf
