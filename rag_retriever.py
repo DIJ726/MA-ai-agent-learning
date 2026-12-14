@@ -51,7 +51,8 @@ _DOC_SUFFIXES = ('.md', '.txt', '.pdf')
 CORE_DOCS = ('agent-guide.md', 'product-catalog.md')
 # 康熙部首（U+2F00–U+2FDF）与 CJK 部首补充（U+2E80–U+2EFF）：字库里这两个区段的字形
 # 和对应汉字共用轮廓，浏览器打印中文 PDF 时文本层会落成部首码位（支→⽀、手→⼿）。
-_CJK_RADICAL_RE = re.compile('[\\u2e80-\\u2fdf]')
+# 用 chr() 拼字符类而不用转义写法：与上面的 _CJK_LO 一致，也避免源码里出现反斜杠转义。
+_CJK_RADICAL_RE = re.compile('[' + chr(0x2E80) + '-' + chr(0x2FDF) + ']')
 
 LlmFn = Callable[[list[dict[str, str]]], str]
 
