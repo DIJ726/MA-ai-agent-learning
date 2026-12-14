@@ -58,7 +58,8 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
 import rag_retriever
-from rag_retriever import RagIndex, build_context, build_index, load_knowledge_base, retrieve
+from rag_retriever import (CORE_DOCS, RagIndex, build_context, build_index,
+                          load_knowledge_base, retrieve)
 from tools import execute_tool
 
 NL = chr(10)
@@ -583,9 +584,11 @@ def _self_check() -> None:
                         chat_llm=fake_chat, tool_executor=fake_tool)
     agent = RagServiceAgent(deps=deps, index=index)
 
-    # 1 建索引：两篇语料、块数非零；embedder 正常
+    # 1 建索引：基线两篇语料必须在，块数非零；embedder 正常
+    # （不断言「目录里只有这两篇」：data/knowledge/ 允许追加语料，多一篇就让断言掀翻的是自测设计问题）
     assert len(index.store) > 0
-    assert set(index.docs) == {'agent-guide.md', 'product-catalog.md'}, sorted(index.docs)
+    missing = set(CORE_DOCS) - set(index.docs)
+    assert not missing, '基线语料缺失：' + str(sorted(missing))
     print('[1] 建索引 ' + str(len(index.docs)) + ' 篇 / ' + str(len(index.store)) + ' 块 / '
           + deps.embedder_name)
 
