@@ -31,8 +31,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from rag_retriever import (Chunk, HashingEmbedder, Hit, NL, build_context,
-                          chunk_text, load_knowledge_base)
+from rag_retriever import (CORE_DOCS, KNOWLEDGE_DIR, Chunk, HashingEmbedder,
+                          Hit, NL, build_context, chunk_text, load_core_docs,
+                          load_document, load_knowledge_base)
 
 # ---------------------------------------------------------------------------
 # 零、常量
@@ -497,9 +498,10 @@ def main() -> int:
         print('skipped ' + str(skipped))
         return 0
 
-    docs, skipped = load_knowledge_base()
+    # 自测固定用 CORE_DOCS 两份 md：图建在 W6 周六量化过的 22 块上，断言才有确定含义。
+    # 目录里多一份 PDF 就让 top1 换人，那是语料变化，不是代码回归。
+    docs = load_core_docs()
     index = build_graph_index(docs)
-    assert not skipped, '知识库载入不应跳过文件'
 
     # [1] 建图规模
     stats = index.graph.stats()
