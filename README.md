@@ -12,7 +12,7 @@
 | W3 | ReAct 骨架、Function Calling、工具路由 | `min_agent.py`、`tools.py` |
 | W4 | MCP Server / Client、订单数据库桥接、知识库资源 | `mcp_hello_server.py`、`mcp_order_server.py`、`mcp_knowledge_server.py`、`mcp_db_tool.py`、`mcp_client.py` |
 | W5 | LangGraph 状态机工作流编排 | `langgraph_min_graph.py`、`langgraph_intent_routing.py`、`langgraph_customer_service.py` |
-| W6 | CrewAI 多智能体骨架、RAG 知识库检索、GraphRAG 对照 | `crew_min_crew.py`、`crew_review_rework.py`、`crew_agent_tooluse.py`、`rag_retriever.py`、`langgraph_rag_service.py`、`graphrag_min_demo.py` |
+| W6 | CrewAI 多智能体骨架、RAG 知识库检索、GraphRAG 对照、PDF 语料接入 | `crew_min_crew.py`、`crew_review_rework.py`、`crew_agent_tooluse.py`、`rag_retriever.py`、`langgraph_rag_service.py`、`graphrag_min_demo.py`、`scripts/make_pdf_corpus.py` |
 
 ## 目录结构
 
@@ -30,10 +30,12 @@
 ├── min_agent.py / tools.py / memory.py   # W3 ReAct 骨架、工具注册表、记忆
 ├── mcp_*_server.py / mcp_db_tool.py / mcp_client.py  # W4 MCP 服务与桥接
 ├── chat_with_llm.py                # LLM 调用层（chat_completion / chat_json，含重试与兜底）
+├── scripts/
+│   └── make_pdf_corpus.py          # Markdown 语料 → 真实中文 PDF（chromium 无头打印）
 ├── notes/                          # 每日学习笔记
 ├── blog/                           # 阶段复盘博客草稿
-├── docs/                           # MCP 调用链路存档、RAG 模块地图（rag-module.md）
-└── data/                           # 知识库语料（knowledge/*.md）与本地 SQLite 示例库（不入库）
+├── docs/                           # MCP 调用链路存档、RAG 模块地图、PDF 语料源（corpus/*.md）
+└── data/                           # 知识库语料（knowledge/*.md、生成物 *.pdf 不入库）与本地 SQLite 示例库（不入库）
 ```
 
 ## W5 客服工作流状态流程图
@@ -100,6 +102,21 @@ flowchart TD
 - `answer_node`：模型抛错退回原始资料并标 `llm_error`，返回空串标 `empty_answer`。
 - `RagDeps.retriever` 可注入，换向量库只改这一处绑定。
 
+### PDF 语料怎么进知识库
+
+`data/knowledge/` 支持 `.md` / `.txt` / `.pdf`。PDF 不让它手工入库，而是由脚本从 Markdown 源重建：
+
+```text
+docs/corpus/after-sales-handbook.md   （源，入库，可读可 diff）
+        │  scripts/make_pdf_corpus.py  （chromium 无头打印）
+        ▼
+data/knowledge/after-sales-handbook.pdf  （生成物，.gitignore 排除）
+```
+
+- 选 chromium 打印而不是手写 PDF 对象：手写 Type0 字体要自造 ToUnicode CMap，中文文本层极易变成不可提取的乱码。
+- **踩到的坑**：Noto CJK 系列渲染中文时，文本层会把部分汉字写成「康熙部首」码位（支→`⽀`、手→`⼿`），关键词检索直接假阴性。两处修：生成侧字体优先 `AR PL UMing CN`（实测 1238 字符零部首残留），载入侧 `load_document` 的 PDF 分支再对 U+2E80–U+2FDF 做定向归一化兜底（外部 PDF 仍可能带部首）。不做整段 NFKC——那会顺带把全角标点改半角，切块断句规则跟着漂。
+- PDF 的文本层保留视觉换行，句子可能被行尾切断，属真实 PDF 共性，未做合并。
+
 ## 运行方式
 
 ```bash
@@ -113,11 +130,15 @@ python langgraph_customer_service.py
 python rag_retriever.py
 python langgraph_rag_service.py
 python graphrag_min_demo.py --compare
+
+# 重建 PDF 语料（需要 chromium；产物被 .gitignore 排除）
+python scripts/make_pdf_corpus.py
 ```
 
 - 默认真实路径：分类 / 闲聊走 `chat_with_llm`，工具分派走 `tools.execute_tool`；需在 `.env` 配置 `DASHSCOPE_API_KEY`。
 - 自测时通过 `ServiceDeps` 注入假分类器 / 假闲聊 / 假执行器，便于离线断言各分支与兜底。
 - RAG 侧 `resolve_embedder('auto')` 有密钥走 DashScope，无密钥降级离线哈希向量（256 维）；`import` 阶段不读 `.env`。
+- 自测固定用 `CORE_DOCS` 两份 md（22 块）做基线，**不做目录扫描**：`data/knowledge/` 追加语料不应把已量化的断言掀翻。
 
 ## W5 检查点对照
 
@@ -127,12 +148,14 @@ python graphrag_min_demo.py --compare
 ## W6 检查点对照
 
 - [x] 多角色协作可运行：`crew_min_crew.py` / `crew_review_rework.py` / `crew_agent_tooluse.py` 均离线自测通过。**注**：用自研骨架实现，未安装官方 `crewai`（依赖过重、会升级既有 `mcp`/`httpx`），属等价达成而非原文形态。
-- [ ] RAG 对知识库 **PDF** 检索增强问答：**未达成**。`load_document` 认 `.pdf`，但环境无 `pypdf`、`data/knowledge/` 下也无 PDF 语料；实测只有「缺库抛 `RuntimeError`」这一条，没有「读 PDF 并据此回答」的证据。当前增强问答跑在 `.md` 语料上（22 块）。
+- [x] RAG 对知识库 **PDF** 检索增强问答：2026-12-14 补齐。装 `pypdf 7.3.1`，`docs/corpus/after-sales-handbook.md` 经 `scripts/make_pdf_corpus.py` 生成 2 页中文 PDF（1238 字符，2 页），`load_document` 解析后进索引 → 全库 3 篇 / 39 块（md 22 + PDF 17）；问「USB 扩展坞掉盘怎么办」top1 = `after-sales-handbook.pdf#13`（0.348），问「电子专票什么时候能申请」top1 = `#16`（0.346），均被引用进上下文。**注**：PDF 是生成物、不入库，clone 后需先跑脚本；无 `pypdf` 或 PDF 缺失时自测会打印提示而不是判过。
 - [~] 技术博客：`blog/2026-12-13_rag-customer-service-agent.md` 草稿完成并入库，**尚未发布到平台**（需本人账号操作）。
 
 ## 已知边界与遗留
 
-- **PDF 检索未验证**：无 `pypdf`、无 PDF 语料；补这一条需可装包的环境 + 一份真实 PDF。
+- **PDF 语料依赖 chromium**：PDF 是生成物、不入库，重建要本机有 `chromium` / `chrome`；换机器或字体不同，文本层可能带康熙部首（载入侧已做归一化兜底）。
+- **PDF 文本层保留视觉换行**：句子会被行尾切断，未做跨行合并；对 180 字符切块影响有限，但短句场景需要留意。
+- **图增强对「故障排查」类问题会退化**：`graphrag_min_demo` 建图只覆盖产品 / 类别 / 政策三类实体。加入 PDF 语料后实测「USB 扩展坞掉盘怎么办」的 top1 由 PDF 块退到产品块（0.45 vs 0.23），因为「扩展坞类」没有 `has_policy` 边、图邻近度把产品块顶了上去；「显示器支架保修多久」仍由图修好（`#6#5#7` → `#7#8#10`）。图增强不是免费午餐，换语料要重新量。
 - **真实 LLM / embedding 端到端未持续验证**：自测以离线假 LLM 断言为主；`--ask` 在无密钥环境只跑通「检索正常 + 生成兜底」分支。
 - 产品推荐为本地静态目录，未接产品库 / 知识库；下单 `create_order` 为本地占位，未接库存 / 支付 / 订单创建。
 - 工具异常只做文本兜底，未接自动重试、人工坐席降级或排队队列。
