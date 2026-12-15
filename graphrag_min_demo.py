@@ -13,19 +13,21 @@ GraphRAG 最小对照实现（第 6 周周六）
 受制于 -> 政策」连起来后，两跳之内就能把售后块拉回上下文。
 
 设计取舍：
-- 抽取不用 LLM（离线无密钥，且要可复跑）：从 Markdown 小节标题抽产品，从售后段落抽类别与政策。
-  这是规则抽取，覆盖窄但有确定性；换成 LLM 抽取只需替换 extract_entities。
+- 抽取不用 LLM（离线无密钥，且要可复跑）：从 Markdown 小节标题抽产品，从售后段落抽类别与政策，
+  从「设备 + 现象：处理方案」这种行抽故障。这是规则抽取，覆盖窄但有确定性；
+  换成 LLM 抽取只需替换 extract_*。
 - 图只存实体与关系，块归属记在实体上（Entity.chunk_ids），检索仍以「块」为最终上下文单元。
 - 不碰 rag_retriever 的 VectorStore 内部结构，自己持有块与向量，并显式断言与既有实现一致。
 
 运行：
-    python graphrag_min_demo.py           # 15 组离线自测
+    python graphrag_min_demo.py           # 19 组离线自测
     python graphrag_min_demo.py --compare # 打印若干问题的两路检索结果对照
 '''
 
 from __future__ import annotations
 
 import math
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,21 +59,45 @@ KIND_HINTS = ('键盘', '鼠标', '扩展坞', '支架', '内胆包')
 #: 不适合当产品实体的小节标题（目录 / 售后段落本身）。
 SKIP_HEADINGS = ('产品知识库', '售后与配送说明', 'Agent 入门知识库')
 
+#: 「N 个月」「N 天」：只认紧贴量词的那组数字。旧实现把一行里所有数字 join 起来，
+#: 于是「7 天无理由退货…15 天质量问题换新」被抽成「8715天质量问题换新」——图里编出
+#: 知识库没有的政策。这里改成只取量词前那一组，编号见自测 [16]。
+#: 字符类写成 [0-9] 而不是简写转义、空白写成空格加星号：源码里一个反斜杠都不留，
+#: 走连接器推文件时不必手写二次转义（12/14 曾被这一层转义坑过）。
+_MONTH_RE = re.compile('([0-9]+) *个月')
+_DAY_RE = re.compile('([0-9]+) *天')
+#: 政策句内部的分隔：逗号、分号。顿号不能切，它是「键盘类、鼠标类 12 个月」的类别列表分隔。
+_CLAUSE_SEP = '，；'
+_CATEGORY_SEP = '、/／'
+#: 故障行冒号前短语的长度上限。超了就不当「设备 + 现象」，宁可漏抽。
+MAX_SYMPTOM_LEN = 14
+
 
 # ---------------------------------------------------------------------------
 # 一、图的数据结构
 # ---------------------------------------------------------------------------
 @dataclass
 class Entity:
-    '''图中的一个实体：产品 / 类别 / 政策。chunk_ids 是它在知识库里出现的块。'''
+    '''图中的一个实体：产品 / 类别 / 政策 / 故障。chunk_ids 是它在知识库里出现的块。
+
+    aliases 存「同一实体的另一种叫法」：故障实体的现象短语（「USB 扩展坞掉盘」的「掉盘」）
+    靠它命中，否则用户把设备名写短一点就链不上。
+    '''
 
     name: str
     kind: str
     chunk_ids: list[str] = field(default_factory=list)
+    aliases: list[str] = field(default_factory=list)
 
     def add_chunk(self, chunk_id: str) -> None:
         if chunk_id and chunk_id not in self.chunk_ids:
             self.chunk_ids.append(chunk_id)
+
+    def add_alias(self, alias: str) -> None:
+        '''登记别名。与正名相同、或为空串时不登记，免得自测里出现重复命中。'''
+        alias = (alias or '').strip()
+        if alias and alias != self.name and alias not in self.aliases:
+            self.aliases.append(alias)
 
 
 @dataclass
@@ -139,7 +165,7 @@ class KnowledgeGraph:
             kinds[entity.kind] = kinds.get(entity.kind, 0) + 1
         return {'entities': len(self.entities), 'relations': len(self.relations),
                 'products': kinds.get('product', 0), 'categories': kinds.get('category', 0),
-                'policies': kinds.get('policy', 0)}
+                'policies': kinds.get('policy', 0), 'faults': kinds.get('fault', 0)}
 
 
 # ---------------------------------------------------------------------------
@@ -173,11 +199,67 @@ def infer_category(product_name: str) -> str:
     return ''
 
 
+def _clean_bullet(line: str) -> str:
+    '''去掉列表符号与首尾空白；不是正文行（空行、标题行）返回空串。'''
+    body = line.strip().lstrip(' -*>').strip()
+    if not body or body.startswith('#') or body.startswith('|'):
+        return ''
+    return body
+
+
+def _category_tokens(prefix: str) -> list[str]:
+    '''从政策句的数字前的半截里取类别名。
+
+    两种真实写法都要吃下：
+        「键盘 / 鼠标类质保 12 个月」        -> 类别在前、质保在后
+        「质保期按品类划分：键盘类、鼠标类 12 个月」 -> 描述前缀 + 冒号 + 类别列表
+    含数字的片段一律丢掉（「单价低于 100 元」这种）——类别名里不该有数字。
+    '''
+    text = prefix.strip()
+    if text.endswith('质保'):
+        text = text[:-2]
+    for colon in ('：', ':'):
+        if colon in text:
+            text = text.rsplit(colon, 1)[1]
+            break
+    tokens: list[str] = []
+    for raw in re.split('[' + _CATEGORY_SEP + ']', text):
+        token = raw.strip()
+        if not token or any(ch.isdigit() for ch in token):
+            continue
+        if not token.endswith('类'):
+            token = token + '类'
+        if len(token) <= 8 and token not in tokens:
+            tokens.append(token)
+    return tokens
+
+
+def _parse_policy_clause(clause: str) -> list[tuple[str, str]]:
+    '''解析一个政策小句，返回 [(类别, 政策名)]；解析不出返回空列表。
+
+    只认两种句式：`<类别列表> 质保/... N 个月` 与 `... N 天质量问题换新`。
+    抽不出来就不入图 —— 图一旦编出数据里没有的边，后面所有检索结论都不可信。
+    '''
+    if '换新' in clause:
+        head = clause.split('换新', 1)[0]
+        days = _DAY_RE.findall(head)
+        if not days:
+            return []
+        return [('全品类', days[-1] + '天质量问题换新')]
+    month = _MONTH_RE.search(clause)
+    if not month:
+        return []
+    categories = _category_tokens(clause[:month.start()])
+    # 政策名统一带「质保」前缀：「扩展坞类、支架类 6 个月」这句本身没有「质保」二字
+    # （写在前一句「质保期按品类划分：」里），不带前缀的话图里会出现一个叫「6个月」的实体。
+    return [(category, '质保' + month.group(1) + '个月') for category in categories]
+
+
 def extract_policies(chunks: list[Chunk]) -> list[tuple[str, str, str]]:
     '''从售后段落抽 (类别名, 政策名, 块 id)。
 
-    只认两种写法：`X 类质保 N 个月` 与 `N 天质量问题换新`。抽不出来的政策就不入图，
-    宁可图小也不瞎猜 —— 图一旦编出数据里没有的边，后面所有检索结论都不可信。
+    先按「，；」切成小句再逐个解析，不做整行匹配：PDF 里一条句子里挤着
+    「… 7 天无理由退货 … 15 天质量问题换新」，整行匹配必然串号（旧实现抽出过 8715 天）。
 
     返回形如 [('键盘类', '质保12个月', 'product-catalog.md#10'), ...]。
     '''
@@ -186,25 +268,51 @@ def extract_policies(chunks: list[Chunk]) -> list[tuple[str, str, str]]:
         if '质保' not in chunk.text and '换新' not in chunk.text:
             continue
         for line in chunk.text.split(NL):
-            body = line.lstrip('- ').strip()
-            if not body or body.startswith('#'):
+            body = _clean_bullet(line)
+            if not body:
                 continue
-            for part in body.replace('。', '，').split('，'):
-                part = part.strip()
-                if '质保' in part:
-                    left, right = part.split('质保', 1)
-                    digits = ''.join(ch for ch in right if ch.isdigit())
-                    if not digits:
-                        continue
-                    for raw in left.replace(' ', '').split('/'):
-                        base = raw[:-1] if raw.endswith('类') else raw
-                        if base:
-                            found.append((base + '类', '质保' + digits + '个月', chunk.chunk_id))
-                elif '换新' in part and '天' in part:
-                    digits = ''.join(ch for ch in part if ch.isdigit())
-                    if digits:
-                        found.append(('全品类', digits + '天质量问题换新', chunk.chunk_id))
+            for clause in re.split('[' + _CLAUSE_SEP + ']', body):
+                for category, policy in _parse_policy_clause(clause.strip()):
+                    found.append((category, policy, chunk.chunk_id))
     return found
+
+
+def extract_faults(chunks: list[Chunk],
+                   products: dict[str, Any]) -> tuple[list[tuple[str, str, str, str]], list[str]]:
+    '''从「设备 + 现象：处理方案」这种行抽故障，返回 ([(故障名, 归属产品, 现象, 块 id)], 备注)。
+
+    为什么不靠小节标题定位「常见故障速查」：PDF 段落没有 heading 元数据（提取出的文本层
+    里标题和正文一样是普通行），靠标题定位会整段漏抽。改成「以已知产品名开头 + 冒号前是
+    一句短语」这种形状判定，对 md 与 PDF 一视同仁。
+
+    归属到产品而不是类别：故障现象是型号相关的（K87 连击、M2 断连），挂到类别层会让
+    「扩展坞类质保多久」这类政策问题把故障块一起拉进上下文。归属不到产品的行只计数，不逐条刷备注
+    —— 知识库里含冒号的说明行（「售价：¥329.00」「标准快递：…」）本来就多，逐条记会把备注冲成噪声。
+    '''
+    names = sorted(products, key=len, reverse=True)
+    faults: list[tuple[str, str, str, str]] = []
+    notes: list[str] = []
+    skipped = 0
+    for chunk in chunks:
+        for line in chunk.text.split(NL):
+            body = _clean_bullet(line)
+            if '：' not in body:
+                continue
+            head, tail = body.split('：', 1)
+            head, tail = head.strip(), tail.strip()
+            device = next((name for name in names if head.startswith(name)), '')
+            symptom = head[len(device):].strip() if device else ''
+            if not device:
+                skipped += 1
+                continue
+            if not symptom or len(symptom) > MAX_SYMPTOM_LEN or any(ch.isdigit() for ch in symptom):
+                continue
+            if not tail:
+                continue
+            faults.append((head, device, symptom, chunk.chunk_id))
+    if skipped:
+        notes.append('另有 ' + str(skipped) + ' 行含冒号但不以已知产品开头，未当故障入图')
+    return faults, notes
 
 
 def build_graph(chunks: list[Chunk]) -> tuple[KnowledgeGraph, list[str]]:
@@ -239,6 +347,18 @@ def build_graph(chunks: list[Chunk]) -> tuple[KnowledgeGraph, list[str]]:
             graph.adj.setdefault(base, [])
             notes.append('类别「' + base + '」仅由产品推断，政策段未提及，无 has_policy 边')
         graph.add_relation(name, base, 'belongs_to')
+
+    # 故障实体放最后建：它要挂到已存在的产品实体上，add_relation 才有头尾可查。
+    # 只拿 kept（真被当成产品的标题）去匹配设备名，避免 agent-guide 的小节标题被当设备。
+    faults, fault_notes = extract_faults(chunks, kept)
+    notes.extend(fault_notes)
+    for fault_name, device, symptom, chunk_id in faults:
+        entity = graph.add_entity(fault_name, 'fault')
+        entity.add_chunk(chunk_id)
+        entity.add_alias(symptom)
+        # 切块有 60 字重叠，同一故障行会落进相邻两块，关系会重复建 —— 关系和块分开去重。
+        if not any(r.head == fault_name and r.tail == device for r in graph.relations):
+            graph.add_relation(fault_name, device, 'belongs_to')
     return graph, notes
 
 
@@ -307,29 +427,37 @@ def naive_retrieve(index: GraphIndex, query: str, top_k: int = 6,
     return ranked[:max(1, int(top_n))]
 
 
+def _squash(text: str) -> str:
+    '''去掉所有空白并转小写，用于「USB 扩展坞掉盘」与「USB扩展坞掉盘」这类写法差异。'''
+    return ''.join((text or '').split()).lower()
+
+
 def link_entities(query: str, graph: KnowledgeGraph) -> list[str]:
-    '''实体链接：实体名、型号 token（含字母数字）、去掉「类」的类别名，命中即算。
+    '''实体链接：实体名、别名、型号 token（含字母数字）、去掉「类」的类别名，命中即算。
 
     只做完整 token 匹配、不做子串模糊匹配 —— 「K9」不应命中「机械键盘 K87」，
     宁可漏链也不能错链，错链会把无关块拉进上下文。
     型号 token 必须含字母或数字：否则「机械键盘」这种泛指词会把它名下所有型号都连进来，
     问「机械键盘 K9」就会错链到 K87。
+    故障实体不做 token 拆分：它的名字里带「USB」这种片段，拆出来会把所有 USB 问题都链上它。
     长的名字优先，避免「支架类」先于「显示器支架」被命中导致路径变浅。
+    比较前对两边都去空白（_squash）：用户写「USB扩展坞掉盘」不带空格也要能链上。
     '''
-    q = (query or '').strip().lower()
-    if not q:
+    if not (query or '').strip():
         return []
+    q = _squash(query)
     hits: list[str] = []
     for name in sorted(graph.entities, key=len, reverse=True):
         entity = graph.entities[name]
-        aliases = [name]
-        for tok in name.replace('/', ' ').split():
-            if len(tok) >= 2 and any(ch.isascii() and ch.isalnum() for ch in tok):
-                aliases.append(tok)
+        aliases = [name] + list(entity.aliases)
+        if entity.kind != 'fault':
+            for tok in name.replace('/', ' ').split():
+                if len(tok) >= 2 and any(ch.isascii() and ch.isalnum() for ch in tok):
+                    aliases.append(tok)
         if entity.kind == 'category' and name.endswith('类'):
             aliases.append(name[:-1])
         for alias in aliases:
-            if alias.lower() in q:
+            if _squash(alias) in q:
                 hits.append(name)
                 break
     return hits
@@ -373,6 +501,11 @@ def graph_retrieve(index: GraphIndex, query: str, top_k: int = 6, top_n: int = 3
     pool: dict[str, float] = dict(raw[:max(1, int(top_k) * 3)])
     prox: dict[str, float] = {}
     for name, (dist, _path) in reach.items():
+        # 类别实体只是路由节点（「键盘类」本身不是答案），它的块不给邻近度加分。
+        # 否则问「哪款键盘适合办公打字」时，挂靠类别的那几个政策块会靠 prox 抢到 top1 ——
+        # 实测过这条：加了 PDF 政策段之后该问题 top1 从产品块退到政策块，见自测 [19]。
+        if index.graph.entities[name].kind == 'category':
+            continue
         for chunk_id in index.graph.entities[name].chunk_ids:
             if chunk_id in chunk_map:
                 pool.setdefault(chunk_id, base.get(chunk_id, 0.0))
@@ -413,10 +546,12 @@ def category_summary(index: GraphIndex, category: str) -> str:
     lines.append('政策：' + ('、'.join(sorted(policies)) if policies else '未登记'))
     for chunk_id in graph.entities[category].chunk_ids[:1]:
         # 政策块可能横跨两小节（如 #10 前半是内胆包选购提示、后半才是售后说明），
-        # 直接取块首会把无关行当依据，所以按政策关键词挑行。
+        # 直接取块首会把无关行当依据，所以按政策关键词挑行：必须含「质保」且带数字，
+        # 否则 PDF 里「三、质保与维修」这种小节标题行会先被挑中（标题在小节首行）。
         for line in chunk_map[chunk_id].text.split(NL):
-            if '质保' in line and line.strip() and not line.startswith('#'):
-                lines.append('依据（' + chunk_id + '）：' + line.strip()[:90])
+            text = line.strip()
+            if '质保' in text and any(ch.isdigit() for ch in text) and not text.startswith('#'):
+                lines.append('依据（' + chunk_id + '）：' + text[:90])
                 break
     return NL.join(lines)
 
@@ -624,8 +759,69 @@ def main() -> int:
     print('[15] 预算 120 字符 -> context ' + str(len(budget['context'])) + ' 字符（既有 build_context '
           + '计数偏差 ±3），引用 ' + str(len(budget['citations'])) + ' 条')
 
+    # ---- 以下在全量语料（含售后手册 PDF）上验证 12/15 修的三处抽取缺陷 ----
+    # 上面 [1]~[15] 跑的是 CORE_DOCS 基线，故意不含 PDF：那是 W6 周日量化过的 22 块，
+    # 断言数字必须能复现。凡「PDF 才有的东西」的断言一律放到全量语料这一段。
+    full_docs, full_skipped = load_knowledge_base()
+    full = build_graph_index(full_docs)
+    print(NL + '[16] 全量语料 ' + str(len(full_docs)) + ' 篇 / ' + str(len(full.chunks)) + ' 块 图 '
+          + str(full.graph.stats()) + ' 跳过 ' + str(full_skipped))
+
+    # [16] 政策抽取不串号：一行里有多组数字时，只取紧贴量词的那组。
+    # 旧实现 join 了一行里所有数字，抽出过「8715天质量问题换新」（7 天 + 15 天被拼一起）。
+    assert _parse_policy_clause('全品类支持 7 天质量问题换新') == [('全品类', '7天质量问题换新')], '换新天数字应单个'
+    assert _parse_policy_clause('7 天无理由退货仅限未拆封') == [], '无「换新」不应成政策'
+    assert _parse_policy_clause('质保期按品类划分：键盘类、鼠标类 12 个月') == [
+        ('键盘类', '质保12个月'), ('鼠标类', '质保12个月')], '冒号后的类别列表应逐个成政策'
+    assert _parse_policy_clause('扣 5% 折旧后退款') == [], '无「个月」不应成政策'
+    policy_names = {name for name, entity in full.graph.entities.items() if entity.kind == 'policy'}
+    print('[16] 政策实体：' + str(sorted(policy_names)))
+    assert '8715天质量问题换新' not in policy_names, '数字不应被拼成一个号'
+    assert policy_names == {'7天质量问题换新', '15天质量问题换新', '质保12个月', '质保6个月',
+                            '质保3个月'}, '政策实体应为这 5 个'
+
+    # [17] PDF 的品类质保表入图：六个类别全都要挂上政策。
+    # 旧实现按「，」切句，「扩展坞类、支架类 6 个月」这句被整句丢弃 —— 扩展坞类、包类
+    # 只有产品挂靠没有政策，问「扩展坞类质保多久」时图检索（0.287）反而低于纯向量（0.410）。
+    triples = [(r.head, r.tail) for r in full.graph.relations if r.label == 'has_policy']
+    print('[17] has_policy：' + str(sorted(triples)))
+    for pair in (('扩展坞类', '质保6个月'), ('包类', '质保3个月'), ('键盘类', '质保12个月')):
+        assert pair in triples, 'PDF 品类质保表应入图：' + str(pair)
+    assert not any('仅由产品推断' in note for note in full.notes), '不应再有类别缺政策'
+    ask17 = graph_retrieve(full, '扩展坞类质保多久', top_n=3)[0]
+    naive17 = naive_retrieve(full, '扩展坞类质保多久', top_n=3)
+    print('[17] 「扩展坞类质保多久」图 ' + str([('%.3f' % h.score, h.chunk.chunk_id) for h in ask17])
+          + ' / 纯向量 ' + str([('%.3f' % h.score, h.chunk.chunk_id) for h in naive17]))
+    assert ask17[0].score > naive17[0].score, '政策入图后图检索应好于纯向量'
+
+    # [18] 故障实体：从「设备 + 现象：方案」抽出来挂到产品上，并能让故障问题命中故障块。
+    # 修复前「USB 扩展坞掉盘怎么办」图 top1 是 product-catalog.md#5（产品块，0.446），
+    # 正确块 after-sales-handbook.pdf#13 被挤到第 3（0.229）—— 图增强比纯向量还差。
+    faults = {name: entity for name, entity in full.graph.entities.items() if entity.kind == 'fault'}
+    print('[18] 故障实体 ' + str(len(faults)) + ' 个：' + str(sorted(faults)))
+    assert len(faults) == 8, '售后手册有 8 条故障，应全抽到'
+    stuck = faults['USB 扩展坞掉盘']
+    assert stuck.aliases == ['掉盘'], '故障实体应把现象登记成别名'
+    assert 'after-sales-handbook.pdf#13' in stuck.chunk_ids, '故障块应记在故障实体上'
+    assert ('USB 扩展坞掉盘', 'USB 扩展坞') in [(r.head, r.tail) for r in full.graph.relations], '应挂到产品'
+    assert 'USB 扩展坞掉盘' in link_entities('USB扩展坞掉盘怎么办', full.graph), '不带空格也要链得上'
+    for query, expect in (('USB 扩展坞掉盘怎么办', 'after-sales-handbook.pdf#13'),
+                          ('无线鼠标 M2 指针漂移怎么处理', 'after-sales-handbook.pdf#11')):
+        got = graph_retrieve(full, query, top_n=3)[0]
+        print('[18] 「' + query + '」图 top1 ' + ('%.3f' % got[0].score) + ' ' + got[0].chunk.chunk_id)
+        assert got[0].chunk.chunk_id == expect, '故障问题 top1 应为故障块：' + query
+
+    # [19] 类别实体不当答案块：它的块不给邻近度加分。
+    # 加 PDF 政策段之后，「哪款键盘适合办公打字」图 top1 一度退到 after-sales-handbook.pdf#5
+    # （政策块 0.409），把真正该答的 product-catalog.md#1 挤到第 2 —— 因为政策块挂在类别实体上，
+    # 拿了 prox=1.0，而产品块要 1 跳只有 0.5。跳过 category 的块之后 top1 回到产品块。
+    pick = graph_retrieve(full, '哪款键盘适合办公打字，多少钱', top_n=3)[0]
+    print('[19] 「哪款键盘适合办公打字，多少钱」图 top1 ' + ('%.3f' % pick[0].score) + ' '
+          + pick[0].chunk.chunk_id)
+    assert pick[0].chunk.chunk_id == 'product-catalog.md#1', '选购类问题 top1 应是产品块'
+
     print(NL + '=== GraphRAG 对照自测通过：规则建图 + 实体链接 + 2 跳邻域扩展 '
-          '+ 三分项重排 + 四类兜底 + 类别摘要 ===')
+          '+ 三分项重排 + 四类兜底 + 类别摘要 + 故障实体 ===')
     return 0
 
 
