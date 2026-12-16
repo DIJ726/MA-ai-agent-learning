@@ -338,7 +338,9 @@ def build_context(hits: list[Hit], max_chars: int = 600) -> tuple[str, list[dict
             break
         body = hit.chunk.text
         if len(body) > budget:
-            body = body[:budget].rstrip() + '...'
+            # 截断后还要拼 '...'（3 字符），正文只能取 budget - 3。之前取 body[:budget] 再拼，
+            # 总长会超预算最多 3 字符（预算 120 实测 123，2026-12-16 修）。
+            body = body[:budget - 3].rstrip() + '...'
         blocks.append(tag + NL + body)
         citations.append({'id': i, 'chunk_id': hit.chunk.chunk_id,
                           'doc_id': hit.chunk.doc_id, 'score': hit.score})
