@@ -20,7 +20,7 @@ GraphRAG 最小对照实现（第 6 周周六）
 - 不碰 rag_retriever 的 VectorStore 内部结构，自己持有块与向量，并显式断言与既有实现一致。
 
 运行：
-    python graphrag_min_demo.py           # 19 组离线自测
+    python graphrag_min_demo.py           # 23 组离线自测
     python graphrag_min_demo.py --compare # 打印若干问题的两路检索结果对照
 '''
 
@@ -71,6 +71,20 @@ _CLAUSE_SEP = '，；'
 _CATEGORY_SEP = '、/／'
 #: 故障行冒号前短语的长度上限。超了就不当「设备 + 现象」，宁可漏抽。
 MAX_SYMPTOM_LEN = 14
+
+#: 「全品类」范围实体的名字。语料里写「全品类支持 7 天质量问题换新」，意思是这条政策适用于
+#: 所有类别。建图时把这条覆盖面关系显式成「各类别 belongs_to 全品类」的边 —— 依据是原文
+#: 的「全品类」三个字，不是猜的；否则换新政策只挂在全品类上，问「K87 能换新吗」时
+#: 从键盘类根本走不到它（自测 [21]）。
+ALL_SCOPE = '全品类'
+
+#: 政策意图词：(政策关键词, 查询同义词)。查询命中右侧任一词 → 视为在问左侧关键词对应的政策。
+#: 只列图上真的建了政策的类别：退货 / 运费 / 发票在语料里有文字，但没抽成政策实体，
+#: 列进来只会命中空集，所以不列。
+POLICY_INTENTS = (
+    ('质保', ('质保', '保修', '保固')),
+    ('换新', ('换新',)),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +362,15 @@ def build_graph(chunks: list[Chunk]) -> tuple[KnowledgeGraph, list[str]]:
             notes.append('类别「' + base + '」仅由产品推断，政策段未提及，无 has_policy 边')
         graph.add_relation(name, base, 'belongs_to')
 
+    # 「全品类」覆盖所有类别：给每个类别补一条 belongs_to 全品类 的边，换新政策才可达。
+    # 放在 kept 循环之后：此时由政策段抽出的类别、由产品推断的类别都已存在。
+    if ALL_SCOPE in graph.entities:
+        for name in list(graph.entities):
+            entity = graph.entities[name]
+            if entity.kind != 'category' or name == ALL_SCOPE:
+                continue
+            graph.add_relation(name, ALL_SCOPE, 'belongs_to')
+
     # 故障实体放最后建：它要挂到已存在的产品实体上，add_relation 才有头尾可查。
     # 只拿 kept（真被当成产品的标题）去匹配设备名，避免 agent-guide 的小节标题被当设备。
     faults, fault_notes = extract_faults(chunks, kept)
@@ -474,14 +497,51 @@ def graph_expand(graph: KnowledgeGraph, seeds: list[str],
     return merged
 
 
+def policy_intents(query: str) -> list[str]:
+    '''查询命中的政策关键词（按 POLICY_INTENTS 顺序）；没命中返回空列表。'''
+    q = query or ''
+    return [key for key, words in POLICY_INTENTS if any(word in q for word in words)]
+
+
+def _join_path(path: list[str]) -> str:
+    '''把邻域路径（形如 A -belongs_to-> B、B -has_policy-> C 的两段）接成一条链式文本。'''
+    text = ''
+    for item in path:
+        parts = item.partition(' ')
+        text = item if not text else text + ' ' + parts[2]
+    return text
+
+
+def policy_facts(graph: KnowledgeGraph, reach: dict[str, tuple[int, list[str]]],
+                 intents: list[str]) -> list[str]:
+    '''把邻域里与查询意图匹配的政策实体，转成「图路径 + 依据块」的事实行。
+
+    只挑名字里含意图关键词的政策实体（问质保只给质保 N 个月，问换新只给 N 天质量问题换新）；
+    图里没有对应政策时返回空列表，不拿别的政策硬凑。无实体可链时 reach 为空，同样返回空。
+    '''
+    if not intents or not reach:
+        return []
+    rows: list[tuple[int, str]] = []
+    for name, (dist, path) in reach.items():
+        entity = graph.entities[name]
+        if entity.kind != 'policy' or not any(key in name for key in intents):
+            continue
+        source = entity.chunk_ids[0] if entity.chunk_ids else '无出处块'
+        rows.append((dist, _join_path(path) + '（依据块 ' + source + '）'))
+    rows.sort()
+    return [text for _dist, text in rows]
+
+
 def graph_retrieve(index: GraphIndex, query: str, top_k: int = 6, top_n: int = 3,
                    hops: int = DEFAULT_HOPS) -> tuple[list[Hit], dict[str, Any]]:
     '''图增强检索：向量候选 ∪ 邻域实体的块，统一按三分项打分后取 top_n。
 
-    返回 (结果, 诊断信息)。诊断信息含命中实体、扩展到的实体与路径、是否退回纯向量。
+    返回 (结果, 诊断信息)。诊断信息含命中实体、扩展到的实体与路径、政策意图、图路径事实、
+    是否退回纯向量。
     '''
     q = (query or '').strip()
-    diag: dict[str, Any] = {'seeds': [], 'expanded': {}, 'fallback': '', 'candidates': 0}
+    diag: dict[str, Any] = {'seeds': [], 'expanded': {}, 'fallback': '', 'candidates': 0,
+                            'intents': [], 'facts': []}
     if not q or not index.chunks:
         diag['fallback'] = 'empty_query_or_index'
         return [], diag
@@ -491,8 +551,10 @@ def graph_retrieve(index: GraphIndex, query: str, top_k: int = 6, top_n: int = 3
 
     seeds = link_entities(q, index.graph)
     diag['seeds'] = seeds
+    diag['intents'] = policy_intents(q)
     reach = graph_expand(index.graph, seeds, hops=hops) if seeds else {}
     diag['expanded'] = {name: {'hops': dist, 'path': path} for name, (dist, path) in reach.items()}
+    diag['facts'] = policy_facts(index.graph, reach, diag['intents'])
     if not seeds:
         diag['fallback'] = 'no_entity_linked'
         return naive_retrieve(index, q, top_k=top_k, top_n=top_n), diag
@@ -581,7 +643,16 @@ def graph_answer(index: GraphIndex, query: str, llm: Optional[Callable] = None,
     if not kept:
         return {'answer': '未检索到相关资料，无法回答。', 'context': '', 'citations': [],
                 'hits': kept, 'diag': diag, 'llm_calls': 0, 'note': 'no_hit'}
-    context, citations = build_context(kept, max_chars=max_chars)
+    facts = diag.get('facts') or []
+    if facts:
+        # 图路径事实放在块之前：它是图直接给出的结论（例如「扩展坞类 -has_policy-> 质保6个月」），
+        # 块则是出处与细节。事实块占用的字符要从 max_chars 里扣掉，保证总长不超预算。
+        facts_block = '【图关系事实】' + NL + NL.join(facts)
+        inner = max_chars - len(facts_block) - 2
+        body, citations = build_context(kept, max_chars=inner) if inner > 0 else ('', [])
+        context = facts_block + (NL + NL + body if body else '')
+    else:
+        context, citations = build_context(kept, max_chars=max_chars)
     system = ('你是客服助手。只依据【检索资料】回答，资料没写就说没有，不要编。' + NL
               + '回答末尾用 [编号] 标注依据。')
     user = '【检索资料】' + NL + context + NL + NL + '【问题】' + query
@@ -751,13 +822,14 @@ def main() -> int:
     assert category_summary(index, '不存在的类') == '', '未知类别应返回空串'
 
     # [15] 上下文预算与引用编号
-    # 注：既有 rag_retriever.build_context 的分隔符计数有约 1~3 字符偏差（预算 600 实测 603），
-    # 属周四产物，今日不动它，这里按「预算 + 4」断言并把实测值打出来。
+    # 2026-12-16 修了 rag_retriever.build_context 的截断：之前取 body[:budget] 再拼 '...'，总长
+    # 会超预算最多 3 字符（预算 120 实测 123）。现在 '...' 算在预算里，严格不超过 max_chars；
+    # 图关系事实块也计入同一个预算。此前本组按「预算 + 4」宽松断言，现在收紧到 max_chars。
     budget = graph_answer(index, '显示器支架保修几个月', llm=lambda m: 'OK [1]', max_chars=120)
-    assert len(budget['context']) <= 124, '上下文不应超预算 4 字符以上'
+    assert len(budget['context']) <= 120, '上下文不应超预算'
     assert budget['citations'][0]['id'] == 1, '引用编号应从 1 开始'
-    print('[15] 预算 120 字符 -> context ' + str(len(budget['context'])) + ' 字符（既有 build_context '
-          + '计数偏差 ±3），引用 ' + str(len(budget['citations'])) + ' 条')
+    print('[15] 预算 120 字符 -> context ' + str(len(budget['context'])) + ' 字符（含图关系事实），引用 '
+          + str(len(budget['citations'])) + ' 条')
 
     # ---- 以下在全量语料（含售后手册 PDF）上验证 12/15 修的三处抽取缺陷 ----
     # 上面 [1]~[15] 跑的是 CORE_DOCS 基线，故意不含 PDF：那是 W6 周日量化过的 22 块，
@@ -820,8 +892,52 @@ def main() -> int:
           + pick[0].chunk.chunk_id)
     assert pick[0].chunk.chunk_id == 'product-catalog.md#1', '选购类问题 top1 应是产品块'
 
+    # ---- 以下验证 12/16 新增的图路径事实（复合问题：故障 + 政策意图）----
+
+    # [20] 复合问题「USB 扩展坞掉盘了，还在质保期内吗？」：故障块 + 政策结论同时进上下文。
+    # 12/15 收尾时记的遗留项：该问题 top3 是 pdf#13、pdf#12、product-catalog.md#5，
+    # 政策块 after-sales-handbook.pdf#5（0.380）排第 4 —— 政策块余弦只有 0.213，光靠 prox 加
+    # 0.15 挤不过 0 跳的故障块。但图里明明已有「扩展坞类 -has_policy-> 质保6个月」这条路径，
+    # 之前只把它当重排信号，没写进上下文；现在由 graph_answer 以【图关系事实】给出。
+    seen20: dict[str, Any] = {}
+
+    def fake20(messages):
+        seen20['messages'] = messages
+        return '扩展坞类质保 6 个月 [1]'
+
+    r20 = graph_answer(full, 'USB 扩展坞掉盘了，还在质保期内吗？', llm=fake20)
+    facts20 = r20['diag']['facts']
+    print('[20] 复合问题 intents=' + str(r20['diag']['intents']) + ' facts=' + str(facts20))
+    assert r20['note'] == 'ok' and r20['diag']['intents'] == ['质保'], '应识别出质保意图'
+    assert facts20 == ['扩展坞类 -has_policy-> 质保6个月（依据块 after-sales-handbook.pdf#5）'], '事实应来自图上路径'
+    assert r20['context'].startswith('【图关系事实】'), '上下文应先给图关系事实'
+    assert '质保6个月' in seen20['messages'][1]['content'], 'LLM 应收到政策事实'
+    assert 'after-sales-handbook.pdf#13' in [c['chunk_id'] for c in r20['citations']], '故障块仍应在上下文里'
+    assert len(r20['context']) <= 600, '加入事实块后总长仍不应超预算'
+
+    # [21] 换新意图走「键盘类 belongs_to 全品类 has_policy 换新」两跳：新补的覆盖面边让换新政策可达。
+    r21 = graph_answer(full, '机械键盘 K87 按键连击能换新吗？', llm=lambda m: '可以 [1]')
+    facts21 = r21['diag']['facts']
+    print('[21] 换新 facts=' + str(facts21))
+    assert ('键盘类', '全品类') in [(r.head, r.tail) for r in full.graph.relations], '各类别应挂到全品类'
+    assert any('15天质量问题换新' in f and '全品类' in f for f in facts21), '换新事实应经全品类到达'
+    assert all('换新' in f for f in facts21), '只给与意图匹配的政策'
+    assert 'after-sales-handbook.pdf#10' in [c['chunk_id'] for c in r21['citations']], '故障块仍应在上下文里'
+
+    # [22] 另一个质保复合问题：无线鼠标 M2 指针漂移，质保多久？—— 只给质保政策，不混入换新。
+    r22 = graph_answer(full, '无线鼠标 M2 指针漂移，质保多久？', llm=lambda m: '12 个月 [1]')
+    print('[22] 鼠标质保 facts=' + str(r22['diag']['facts']))
+    assert any('鼠标类' in f and '质保12个月' in f for f in r22['diag']['facts']), '应有鼠标类质保事实'
+    assert r22['diag']['facts'] and all('质保' in f for f in r22['diag']['facts']), '不应混入换新政策'
+
+    # [23] 不该贴事实的三种情况：无政策意图 / 选购问题 / 图里没建该类政策（退货、运费）。
+    for q23 in ('USB 扩展坞掉盘怎么办', '哪款键盘适合办公打字，多少钱', '包类退货要运费吗'):
+        _hits23, diag23 = graph_retrieve(full, q23, top_n=3)
+        print('[23] 「' + q23 + '」intents=' + str(diag23['intents']) + ' facts=' + str(len(diag23['facts'])))
+        assert diag23['facts'] == [], '不应凭空贴政策事实：' + q23
+
     print(NL + '=== GraphRAG 对照自测通过：规则建图 + 实体链接 + 2 跳邻域扩展 '
-          '+ 三分项重排 + 四类兜底 + 类别摘要 + 故障实体 ===')
+          '+ 三分项重排 + 四类兜底 + 类别摘要 + 故障实体 + 图路径事实 ===')
     return 0
 
 
