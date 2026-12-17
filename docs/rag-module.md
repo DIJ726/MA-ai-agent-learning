@@ -48,7 +48,8 @@ context + citations  →  answer_with_rag() 或 answer_node()
 | 切块 | `chunk_text(text, chunk_size=180, overlap=60, doc_id='doc')` | `list[Chunk]` |
 | 向量 | `HashingEmbedder.embed(texts, text_type)` / `DashScopeEmbedder.embed(...)` | `list[list[float]]` |
 | 选型 | `resolve_embedder(mode='auto')`，`mode in {'auto','offline','dashscope'}` | `(实例, 说明)` |
-| 建库 | `build_index(documents, embedder=None, chunk_size=180, overlap=60, index_path=None)` | `RagIndex(embedder, store, docs, notes)` |
+| 建库 | `build_index(documents, embedder=None, chunk_size=180, overlap=60, index_path=None, incremental=False)` | `RagIndex(embedder, store, docs, notes)`；`notes` 记增量复用 / 重建 / 移除与退回原因 |
+| 落盘 | `VectorStore.save(path, meta=None)` / `VectorStore.load_with_meta(path)` | `Path` / `(VectorStore, meta)`；`load(path)` 旧读法不变 |
 | 召回 | `retrieve(index, query, top_k=6, top_n=3, alpha=0.6)` | `(raw, reranked)` |
 | 拼接 | `build_context(hits, max_chars=600)` | `(text, citations)` |
 | 问答 | `answer_with_rag(index, query, llm=None, ...)` | `RagAnswer` |
@@ -116,8 +117,8 @@ python graphrag_min_demo.py        # 15 组离线断言 + --compare 传统/图�
 | 2 | 块内跨小节混杂 | `#9` 块首挂「耳机支架」标题，正文是内胆包选购 | 检索对了块、内容答非所问 |
 | 3 | `build_context` ±3 字符预算偏差（**已于 2026-12-16 修复**） | 修复前预算 120 实测 123、600 实测 603；现在截断时把 `...` 的 3 字符算进预算 | 已消除 |
 | 4 | 无 MMR 去冗余 | 三条命中可来自同一小节 | 上下文预算被同义内容浪费 |
-| 5 | 无增量入库 | 每次启动全量重建 | 22 块无感，语料上千块后启动变慢 |
+| 5 | ~~无增量入库~~（**已于 2026-12-17 修复**） | `build_index(..., index_path=..., incremental=True)` 按文档 sha256 指纹比对：没变的文档复用旧块与旧向量（零次 embedding），改了的只重embed该篇，删掉的移除；旧索引缺失 / 损坏 / 切块参数或向量化器不一致时退回全量重建并写进 `notes`。落盘 meta 记 `embedder` / `chunk_size` / `overlap` / `fingerprints` | 已消除（未开 `incremental` 时行为与原来完全一致） |
 | 6 | 实体消歧弱 | 「机械键盘」曾错链到 K87，已限制为「含字母数字才作别名」 | 型号类问题仍可能误链 |
 | 7 | 失败即整轮抛错 | 检索/生成异常只做文本兜底，无重试退避 | 网络抖动直接降级到兜底话术 |
 
-PDF 检索增强（周检查点②）**仍未验证**：代码路径存在（`load_document` 识别 `.pdf`），但两个环境都没装 `pypdf`、也没有真实 PDF 语料，所以只有“缺库时报错清晰”这一条事实，没有“能读 PDF 并据此回答”的实测。这一条不算达成。
+PDF 检索增强（周检查点②）**已于 2026-12-14 补齐**：云主机装 `pypdf 7.3.1`，`scripts/make_pdf_corpus.py` 生成 2 页中文 PDF，解析后进索引（全库 3 篇 39 块），康熙部首在载入侧归一化。本条为 2026-12-17 回填，原文“仍未验证”的表述已过时。
