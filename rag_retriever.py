@@ -670,7 +670,6 @@ def main() -> int:
     on = Hit(Chunk('on#0', 'on', 0, '机械键盘 K87 用于办公打字'), 0.45)
     q_calc = '机械键盘 办公'
     assert rerank(q_calc, [off, on], top_n=2, alpha=0.6)[0].chunk.chunk_id == 'on#0', '覆盖度加权应让精确块上浮'
-    assert rerank(q_calc, [off, on], top_n=2, alpha=0.6)[0].chunk.chunk_id == 'on#0', '覆盖度加权应让精确块上浮'
     assert rerank(q_calc, [off, on], top_n=2, alpha=1.0)[0].chunk.chunk_id == 'off#0', 'alpha=1 时只看向量分'
     print('[4] 重排生效：alpha=0.6 → on#0 置顶；alpha=1 → 纯向量 off#0 置顶')
 
