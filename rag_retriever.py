@@ -276,26 +276,57 @@ class VectorStore:
         scored.sort(key=lambda h: (-h.score, h.chunk.chunk_id))
         return scored[:max(1, int(top_k))]
 
-    def save(self, path: Path | str = DEFAULT_INDEX_PATH) -> Path:
-        '''块与向量落成 JSON（可读、可 diff）。'''
+    def doc_ids(self) -> list[str]:
+        '''当前库里有块的文档 id（按首次出现顺序去重）。'''
+        seen: list[str] = []
+        for chunk, _vec in self._items:
+            if chunk.doc_id not in seen:
+                seen.append(chunk.doc_id)
+        return seen
+
+    def doc_chunk_count(self, doc_id: str) -> int:
+        '''某篇文档当前的块数；不在库里返回 0。'''
+        return sum(1 for chunk, _vec in self._items if chunk.doc_id == doc_id)
+
+    def drop_doc(self, doc_id: str) -> int:
+        '''删掉某篇文档的全部块与向量，返回删掉的条数（增量重建时先删旧再灌新）。'''
+        before = len(self._items)
+        self._items = [(c, v) for c, v in self._items if c.doc_id != doc_id]
+        return before - len(self._items)
+
+    def save(self, path: Path | str = DEFAULT_INDEX_PATH,
+             meta: Optional[dict[str, Any]] = None) -> Path:
+        '''块与向量落成 JSON（可读、可 diff）；meta 是给增量入库用的附带信息（切块参数、
+        向量化器签名、各文档指纹），load 旧接口会忽略它，不破坏既有读法。'''
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        payload = {'dim': self.dim, 'items': [
+        payload: dict[str, Any] = {'dim': self.dim, 'items': [
             {'chunk_id': c.chunk_id, 'doc_id': c.doc_id, 'index': c.index,
              'text': c.text, 'meta': c.meta, 'vector': v} for c, v in self._items]}
+        if meta:
+            payload['meta'] = meta
         target.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
         return target
 
     @classmethod
     def load(cls, path: Path | str = DEFAULT_INDEX_PATH) -> 'VectorStore':
-        '''读回 save 出来的 JSON 索引。'''
+        '''读回 save 出来的 JSON 索引（只取块与向量，丢弃附带 meta）。'''
+        store, _meta = cls.load_with_meta(path)
+        return store
+
+    @classmethod
+    def load_with_meta(cls, path: Path | str = DEFAULT_INDEX_PATH) -> tuple['VectorStore', dict[str, Any]]:
+        '''读回 save 的 JSON：返回 (向量库, 附带 meta)。旧文件没有 meta 字段时 meta 为空 dict。'''
         data = json.loads(Path(path).read_text(encoding='utf-8'))
+        if not isinstance(data, dict) or not isinstance(data.get('items', []), list):
+            raise ValueError('索引文件结构不对：缺少 items 列表')
         store = cls(data.get('dim'))
         for item in data.get('items') or []:
             store._items.append((Chunk(item['chunk_id'], item['doc_id'], int(item.get('index', 0)),
                                        item['text'], item.get('meta') or {}),
                                 [float(v) for v in item.get('vector') or []]))
-        return store
+        meta = data.get('meta') if isinstance(data.get('meta'), dict) else {}
+        return store, meta
 
 
 # ---------------------------------------------------------------------------
@@ -375,22 +406,99 @@ class RagAnswer:
     notes: str = ''
 
 
+def _doc_fingerprint(text: str) -> str:
+    '''文档内容指纹：原文 UTF-8 的 sha256。正文改一个字指纹就变，只重建该篇。'''
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def _embedder_signature(emb: Any) -> str:
+    '''向量化器签名（名字 + 维度）：换了 embedding 模型，旧向量就不能复用。'''
+    return str(getattr(emb, 'name', type(emb).__name__)) + '/' + str(getattr(emb, 'dim', ''))
+
+
+def _incremental_blocker(old_meta: dict[str, Any], old_store: VectorStore, emb: Any,
+                         chunk_size: int, overlap: int) -> str:
+    '''旧索引能否跨轮复用：能复用返回空串，否则返回原因（用于退回全量重建并写备注）。'''
+    if not isinstance(old_meta, dict) or 'fingerprints' not in old_meta:
+        return '旧索引没有文档指纹（旧版本写的）'
+    if old_meta.get('embedder') != _embedder_signature(emb):
+        return '向量化器不同：旧 ' + str(old_meta.get('embedder')) + ' ≠ 新 ' + _embedder_signature(emb)
+    if old_meta.get('chunk_size') != chunk_size or old_meta.get('overlap') != overlap:
+        return ('切块参数不同：旧 ' + str(old_meta.get('chunk_size')) + '/' + str(old_meta.get('overlap'))
+                + ' ≠ 新 ' + str(chunk_size) + '/' + str(overlap))
+    dim = getattr(emb, 'dim', None)
+    if len(old_store) and dim is not None and old_store.dim != dim:
+        return '向量维度不同：旧 ' + str(old_store.dim) + ' ≠ 新 ' + str(dim)
+    return ''
+
+
 def build_index(documents: dict[str, str], embedder: Any = None, chunk_size: int = 180,
-                overlap: int = 60, index_path: Optional[Path | str] = None) -> RagIndex:
-    '''切分 + 向量化 + 建库；embedder 为 None 时用离线 HashingEmbedder，给 index_path 则落盘。'''
+                overlap: int = 60, index_path: Optional[Path | str] = None,
+                incremental: bool = False) -> RagIndex:
+    '''切分 + 向量化 + 建库；embedder 为 None 时用离线 HashingEmbedder，给 index_path 则落盘。
+
+    incremental=True 且 index_path 指向可读旧索引时走增量（2026-12-17 加）：按文档指纹比对，
+    没变的文档沿用旧块与旧向量、不重复调 embedding；变了的文档先删旧块再重embed；
+    新文档只 embed 自己；documents 里已经没有的文档从库里移除。
+    旧索引缺失 / 损坏 / 切块参数或向量化器不一致时退回全量重建，原因写进 notes，不静默。
+    落盘时把切块参数、向量化器签名、各文档指纹写进 JSON 的 meta，下一次增量才有依据。
+    '''
     emb = embedder or HashingEmbedder()
-    chunks: list[Chunk] = []
-    docs: dict[str, int] = {}
-    for doc_id, text in documents.items():
-        doc_chunks = chunk_text(text, chunk_size=chunk_size, overlap=overlap, doc_id=doc_id)
-        docs[doc_id] = len(doc_chunks)
-        chunks.extend(doc_chunks)
+    target = Path(index_path) if index_path else None
+    notes: list[str] = []
     store = VectorStore()
-    if chunks:
-        store.add(chunks, emb.embed([c.text for c in chunks], 'document'))
-    index = RagIndex(emb, store, docs)
-    if index_path:
-        store.save(index_path)
+    docs: dict[str, int] = {}
+    fingerprints = {doc_id: _doc_fingerprint(text) for doc_id, text in documents.items()}
+    reused: list[str] = []
+    rebuilt: list[str] = []
+
+    if incremental and target is not None:
+        old_store: Optional[VectorStore] = None
+        old_meta: dict[str, Any] = {}
+        if target.exists():
+            try:
+                old_store, old_meta = VectorStore.load_with_meta(target)
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                notes.append('旧索引无法读取（' + type(exc).__name__ + '），退回全量重建')
+        if old_store is not None:
+            blocker = _incremental_blocker(old_meta, old_store, emb, chunk_size, overlap)
+            if blocker:
+                notes.append(blocker + '，退回全量重建')
+            else:
+                store = old_store
+                old_fp = old_meta.get('fingerprints') or {}
+                old_ids = store.doc_ids()
+                removed = [doc_id for doc_id in old_ids if doc_id not in documents]
+                for doc_id in removed:
+                    store.drop_doc(doc_id)
+                for doc_id, text in documents.items():
+                    if doc_id in old_ids and old_fp.get(doc_id) == fingerprints[doc_id]:
+                        reused.append(doc_id)
+                        docs[doc_id] = store.doc_chunk_count(doc_id)
+                        continue
+                    store.drop_doc(doc_id)
+                    doc_chunks = chunk_text(text, chunk_size=chunk_size, overlap=overlap, doc_id=doc_id)
+                    if doc_chunks:
+                        store.add(doc_chunks, emb.embed([c.text for c in doc_chunks], 'document'))
+                    docs[doc_id] = len(doc_chunks)
+                    rebuilt.append(doc_id)
+                notes.append('增量索引：复用 ' + str(len(reused)) + ' 篇，重建 ' + str(len(rebuilt))
+                             + ' 篇，移除 ' + str(len(removed)) + ' 篇')
+    if not docs:
+        # 全量路径（未开增量 / 没有旧索引 / 旧索引不可复用）
+        chunks: list[Chunk] = []
+        for doc_id, text in documents.items():
+            doc_chunks = chunk_text(text, chunk_size=chunk_size, overlap=overlap, doc_id=doc_id)
+            docs[doc_id] = len(doc_chunks)
+            chunks.extend(doc_chunks)
+        if chunks:
+            store.add(chunks, emb.embed([c.text for c in chunks], 'document'))
+
+    index = RagIndex(emb, store, docs, notes)
+    if target is not None:
+        meta = {'embedder': _embedder_signature(emb), 'chunk_size': chunk_size,
+                'overlap': overlap, 'fingerprints': fingerprints}
+        store.save(target, meta=meta)
     return index
 
 
@@ -562,6 +670,7 @@ def main() -> int:
     on = Hit(Chunk('on#0', 'on', 0, '机械键盘 K87 用于办公打字'), 0.45)
     q_calc = '机械键盘 办公'
     assert rerank(q_calc, [off, on], top_n=2, alpha=0.6)[0].chunk.chunk_id == 'on#0', '覆盖度加权应让精确块上浮'
+    assert rerank(q_calc, [off, on], top_n=2, alpha=0.6)[0].chunk.chunk_id == 'on#0', '覆盖度加权应让精确块上浮'
     assert rerank(q_calc, [off, on], top_n=2, alpha=1.0)[0].chunk.chunk_id == 'off#0', 'alpha=1 时只看向量分'
     print('[4] 重排生效：alpha=0.6 → on#0 置顶；alpha=1 → 纯向量 off#0 置顶')
 
@@ -656,7 +765,87 @@ def main() -> int:
         dash_state = '无密钥，按要求抛 RuntimeError'
     print('[10] Embedder 选择：offline 可用；dashscope ' + dash_state)
 
-    print('=== RAG 自测通过：切分 + 建库 + 召回 + 重排 + 拼接 + 端到端问答 + 空召回兜底 ===')
+    # 11 带 meta 的索引文件：save 写 meta、load 旧接口仍能读、load_with_meta 拿得到；
+    # 旧格式（没有 meta 字段）读出来 meta 是空 dict，不破坏既有索引文件。
+    tmp_meta = Path('/tmp/rag_index_meta_selftest.json')
+    index.store.save(tmp_meta, meta={'hello': 'meta', 'n': 1})
+    plain_reload = VectorStore.load(tmp_meta)
+    with_meta, got_meta = VectorStore.load_with_meta(tmp_meta)
+    assert len(plain_reload) == len(index.store) and got_meta == {'hello': 'meta', 'n': 1}, '带 meta 的索引应可往返'
+    raw_payload = json.loads(tmp_meta.read_text(encoding='utf-8'))
+    raw_payload.pop('meta', None)
+    legacy = Path('/tmp/rag_index_legacy_selftest.json')
+    legacy.write_text(json.dumps(raw_payload, ensure_ascii=False), encoding='utf-8')
+    legacy_store, legacy_meta = VectorStore.load_with_meta(legacy)
+    assert len(legacy_store) == len(index.store) and legacy_meta == {}, '无 meta 的旧索引应读出空 meta'
+    print('[11] 索引 meta：带 meta 往返一致，旧格式无 meta 仍可读（meta={}）')
+
+    # 12 增量入库：指纹不变零次 embedding；改一篇只重embed该篇；删文档即移除；
+    # 产物与全量重建逐块一致（chunk_id / 正文 / 向量 / 检索结果都对得上）。
+    class CountingEmbedder(HashingEmbedder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.batches = 0
+            self.texts = 0
+
+        def embed(self, texts: list[str], kind: str = 'document') -> list[list[float]]:
+            self.batches += 1
+            self.texts += len(texts)
+            return super().embed(texts, kind)
+
+    inc_path = Path('/tmp/rag_index_inc_selftest.json')
+    if inc_path.exists():
+        inc_path.unlink()
+    e1 = CountingEmbedder()
+    first = build_index(documents, embedder=e1, index_path=inc_path, incremental=True)
+    assert e1.batches == 1 and e1.texts == len(first.store), '首建没有旧索引，应全量 embed 一次'
+    e2 = CountingEmbedder()
+    second = build_index(documents, embedder=e2, index_path=inc_path, incremental=True)
+    assert e2.texts == 0, '文档都没变时增量构建不应调用 embedding，实际 ' + str(e2.texts)
+    assert any('复用 2 篇，重建 0 篇，移除 0 篇' in n for n in second.notes), second.notes
+    assert [c.chunk_id for c, _ in second.store._items] == [c.chunk_id for c, _ in first.store._items], '零变更应逐块一致'
+
+    catalog2 = catalog + NL + '## 便携支架 Z1' + NL + '便携支架 Z1，售价 ¥99.00，折叠后可放进外套口袋。'
+    changed = {'agent-guide.md': guide, 'product-catalog.md': catalog2}
+    e3 = CountingEmbedder()
+    third = build_index(changed, embedder=e3, index_path=inc_path, incremental=True)
+    full_changed = build_index(changed)
+    assert e3.batches == 1, '只改一篇时只应 embed 一次'
+    assert e3.texts == third.docs['product-catalog.md'], '只重embed改动那篇的块，实际 ' + str(e3.texts)
+    assert third.docs['agent-guide.md'] == first.docs['agent-guide.md'], '未改的文档块数应沿用旧值'
+    assert [c.chunk_id for c, _ in third.store._items] == [c.chunk_id for c, _ in full_changed.store._items], '增量应与全量重建逐块一致'
+    assert [v for _, v in third.store._items] == [v for _, v in full_changed.store._items], '增量复用/重算的向量应与全量重建一致'
+    assert any('复用 1 篇，重建 1 篇，移除 0 篇' in n for n in third.notes), third.notes
+
+    e4 = CountingEmbedder()
+    shrunk = build_index({'product-catalog.md': catalog2}, embedder=e4, index_path=inc_path, incremental=True)
+    assert e4.texts == 0, '删一篇后剩下的文档没变，也不应重embed'
+    assert shrunk.store.doc_ids() == ['product-catalog.md'], '删掉的文档应从索引移除'
+    assert len(shrunk.store) == len(build_index({'product-catalog.md': catalog2}).store), '删文档后条数应与全量一致'
+    assert any('移除 1 篇' in n for n in shrunk.notes), shrunk.notes
+    print('[12] 增量入库：零变更 embed 0 次；改 1 篇只 embed ' + str(e3.texts) + ' 块；删 1 篇移除生效，均与全量重建一致')
+
+    # 13 增量退回全量：切块参数变了 / 向量化器换了，旧向量不能复用，要明确退回并写原因。
+    e5 = CountingEmbedder()
+    resized = build_index({'product-catalog.md': catalog2}, embedder=e5, index_path=inc_path,
+                          chunk_size=120, overlap=40, incremental=True)
+    assert e5.texts == len(resized.store), '切块参数变了应全量重建'
+    assert any('切块参数不同' in n and '退回全量重建' in n for n in resized.notes), resized.notes
+    e6 = CountingEmbedder()
+    e6.name = 'another-embedder-256'
+    switched = build_index({'product-catalog.md': catalog2}, embedder=e6, index_path=inc_path, incremental=True)
+    assert e6.texts == len(switched.store), '向量化器换了应全量重建'
+    assert any('向量化器不同' in n and '退回全量重建' in n for n in switched.notes), switched.notes
+    corrupt = Path('/tmp/rag_index_corrupt_selftest.json')
+    corrupt.write_text('{not json', encoding='utf-8')
+    e7 = CountingEmbedder()
+    recovered = build_index({'product-catalog.md': catalog2}, embedder=e7, index_path=corrupt, incremental=True)
+    assert e7.texts == len(recovered.store), '坏索引应退回全量重建'
+    assert any('无法读取' in n for n in recovered.notes), recovered.notes
+    assert len(recovered.store) == len(build_index({'product-catalog.md': catalog2}).store), '退回全量后结果应完整'
+    print('[13] 增量兜底：切块参数变 / 换向量化器 / 索引损坏 三种情况均退回全量重建并写明原因')
+
+    print('=== RAG 自测通过：切分 + 建库 + 召回 + 重排 + 拼接 + 端到端问答 + 空召回兜底 + 增量入库 ===')
     return 0
 
 
