@@ -16,6 +16,8 @@ Embedding→召回→重排→拼接 → 接入产品知识库」。周三时间
 空库 / 空召回不调 LLM，异常一律兜成可读话术；不引入 chromadb / faiss / numpy
 （venv 均未安装），PDF 走可选 pypdf（2026-12-14 起云主机已装 7.3.1），缺失时抛
 RuntimeError 并提示改用同名 .md；PDF 文本层的康熙部首在载入时归一化回汉字。
+DashScope embedding 的限流 / 超时 / 5xx 按 RetryPolicy 指数退避重试（2026-12-18 加），
+400 类永久错误不重试；检索阶段失败降级为可读话术，不再整轮抛错。
 
 离线自测：python rag_retriever.py
 真实问答：python rag_retriever.py --ask 哪款键盘适合办公
@@ -29,6 +31,7 @@ import json
 import math
 import re
 import sys
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,6 +58,43 @@ CORE_DOCS = ('agent-guide.md', 'product-catalog.md')
 _CJK_RADICAL_RE = re.compile('[' + chr(0x2E80) + '-' + chr(0x2FDF) + ']')
 
 LlmFn = Callable[[list[dict[str, str]]], str]
+
+#: DashScope embedding 可重试的 HTTP 状态：超时 / 限流 / 服务端临时错误；其余 4xx 重试也没用。
+_TRANSIENT_STATUS = (408, 425, 429, 500, 502, 503, 504)
+
+
+class TransientError(RuntimeError):
+    '''可重试的瞬时错误（限流、超时、5xx、网络抖动）；继承 RuntimeError，旧兜底分支无需改。'''
+
+
+@dataclass
+class RetryPolicy:
+    '''瞬时失败的重试策略：最多 attempts 次尝试，第 n 次失败后等 base_delay * 2^(n-1) 秒，封顶 max_delay。
+
+    sleep 可注入：自测传记录函数替代 time.sleep，离线零等待；上线默认 time.sleep。
+    '''
+
+    attempts: int = 3
+    base_delay: float = 0.5
+    max_delay: float = 4.0
+    sleep: Callable[[float], None] = time.sleep
+
+    def delay_for(self, failed_attempt: int) -> float:
+        '''第 failed_attempt 次失败后该等几秒（从 1 开始计数）。'''
+        return min(self.max_delay, self.base_delay * (2 ** max(0, failed_attempt - 1)))
+
+
+def _retry_call(fn: Callable[[], Any], policy: RetryPolicy) -> Any:
+    '''只对 TransientError 重试；别的异常（400/401、返回条数不符等）当场抛，不浪费次数。'''
+    attempts = max(1, int(policy.attempts))
+    for i in range(1, attempts + 1):
+        try:
+            return fn()
+        except TransientError as exc:
+            if i >= attempts:
+                raise TransientError('重试 ' + str(attempts) + ' 次仍失败：' + str(exc)) from exc
+            policy.sleep(policy.delay_for(i))
+    raise AssertionError('unreachable')
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +223,8 @@ class DashScopeEmbedder:
     max_batch: int = 10
     api_key: str = ''
     base_url: str = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+    retry: RetryPolicy = field(default_factory=RetryPolicy)
+    transport: Optional[Callable[..., Any]] = None
 
     def __post_init__(self) -> None:
         if not self.api_key:
@@ -192,23 +234,36 @@ class DashScopeEmbedder:
         if not self.api_key:
             raise RuntimeError('缺少 DASHSCOPE_API_KEY：请写入 .env 后再启用真实 embedding')
 
-    def embed(self, texts: list[str], kind: str = 'document') -> list[list[float]]:
-        '''远程向量化；按批切分（兼容模式单次最多 10 条），异常或条数不符抛 RuntimeError。'''
+    def _post_batch(self, batch: list[str], text_type: str) -> Any:
+        '''发一批 embedding 请求：超时 / 网络错误 / 限流 / 5xx 归为 TransientError 交给重试，其余 4xx 直接抛。'''
         import httpx
 
+        payload = {'model': self.model, 'input': batch, 'dimensions': self.dim,
+                   'text_type': text_type}
+        post = self.transport
+        if post is None:
+            post = httpx.post
+        try:
+            resp = post(self.base_url + '/embeddings',
+                        headers={'Authorization': 'Bearer ' + self.api_key},
+                        json=payload, timeout=45)
+        except httpx.HTTPError as exc:
+            raise TransientError('embedding 网络异常 ' + type(exc).__name__ + '：' + str(exc)) from exc
+        if resp.status_code in _TRANSIENT_STATUS:
+            raise TransientError('embedding 请求失败 HTTP ' + str(resp.status_code))
+        if resp.status_code >= 400:
+            raise RuntimeError('embedding 请求失败 HTTP ' + str(resp.status_code))
+        return resp
+
+    def embed(self, texts: list[str], kind: str = 'document') -> list[list[float]]:
+        '''远程向量化；按批切分（兼容模式单次最多 10 条），瞬时错误按 retry 退避重试，条数不符抛 RuntimeError。'''
         if not texts:
             return []
         out: list[list[float]] = []
         text_type = 'query' if kind == 'query' else 'document'
         for i in range(0, len(texts), self.max_batch):
             batch = texts[i:i + self.max_batch]
-            payload = {'model': self.model, 'input': batch, 'dimensions': self.dim,
-                       'text_type': text_type}
-            resp = httpx.post(self.base_url + '/embeddings',
-                              headers={'Authorization': 'Bearer ' + self.api_key},
-                              json=payload, timeout=45)
-            if resp.status_code >= 400:
-                raise RuntimeError('embedding 请求失败 HTTP ' + str(resp.status_code))
+            resp = _retry_call(lambda b=batch: self._post_batch(b, text_type), self.retry)
             rows = sorted(resp.json().get('data') or [], key=lambda r: r.get('index', 0))
             vectors = [row.get('embedding') or [] for row in rows]
             if len(vectors) != len(batch):
@@ -525,9 +580,14 @@ RAG_SYSTEM_PROMPT = ('你是产品知识库问答助手。只依据【检索资�
 
 def answer_with_rag(index: RagIndex, query: str, llm: Optional[LlmFn] = None, top_k: int = 6,
                     top_n: int = 3, max_chars: int = 600) -> RagAnswer:
-    '''召回 → 重排 → 拼接 → 交给 LLM；空召回直接兜底不调 LLM，LLM 异常回可读话术。'''
+    '''召回 → 重排 → 拼接 → 交给 LLM；空召回直接兜底不调 LLM，检索或 LLM 异常都回可读话术，不整轮抛错。'''
     q = (query or '').strip()
-    raw, hits = retrieve(index, q, top_k=top_k, top_n=top_n)
+    try:
+        raw, hits = retrieve(index, q, top_k=top_k, top_n=top_n)
+    except Exception as exc:  # noqa: BLE001 - 向量化/检索失败（重试用尽后）降级，不打断调用方
+        return RagAnswer(q, '【检索暂时不可用】' + type(exc).__name__ + '：' + str(exc)
+                         + '；本次未调用 LLM，请稍后重试。', '', [], [], [],
+                         getattr(index.embedder, 'name', ''), '检索失败降级：未调用 LLM')
     context, citations = build_context(hits, max_chars=max_chars)
     if not hits:
         return RagAnswer(q, '未检索到相关资料，无法回答该问题。', '', [], raw, [],
@@ -844,7 +904,90 @@ def main() -> int:
     assert len(recovered.store) == len(build_index({'product-catalog.md': catalog2}).store), '退回全量后结果应完整'
     print('[13] 增量兜底：切块参数变 / 换向量化器 / 索引损坏 三种情况均退回全量重建并写明原因')
 
-    print('=== RAG 自测通过：切分 + 建库 + 召回 + 重排 + 拼接 + 端到端问答 + 空召回兜底 + 增量入库 ===')
+    # 14 失败重试退避：embedding 遇 429/5xx/超时按 0.5s→1.0s 退避重试（用注入的 sleep 记录，离线零等待），
+    # 400 不重试；三次用尽不再空等；检索阶段失败降级为可读话术且不调 LLM。
+    import httpx
+
+    class FakeResp:
+        def __init__(self, status: int) -> None:
+            self.status_code = status
+
+        def json(self) -> dict[str, Any]:
+            return {'data': [{'index': 0, 'embedding': [0.1, 0.2]}]}
+
+    slept: list[float] = []
+    seq = [FakeResp(429), FakeResp(503), FakeResp(200)]
+    flaky = {'n': 0}
+
+    def flaky_post(url: str, **kwargs: Any) -> Any:
+        flaky['n'] += 1
+        return seq[flaky['n'] - 1]
+
+    emb_flaky = DashScopeEmbedder(api_key='test', retry=RetryPolicy(sleep=slept.append), transport=flaky_post)
+    assert emb_flaky.embed(['你好'], 'query') == [[0.1, 0.2]], '两次瞬时失败后第三次应成功'
+    assert flaky['n'] == 3 and slept == [0.5, 1.0], '应尝试 3 次并按 0.5s、1.0s 退避，实际 ' + str(slept)
+
+    slept.clear()
+    bad = {'n': 0}
+
+    def bad_post(url: str, **kwargs: Any) -> Any:
+        bad['n'] += 1
+        return FakeResp(400)
+
+    emb_bad = DashScopeEmbedder(api_key='test', retry=RetryPolicy(sleep=slept.append), transport=bad_post)
+    try:
+        emb_bad.embed(['你好'])
+        raise AssertionError('HTTP 400 应抛 RuntimeError')
+    except RuntimeError as exc:
+        assert not isinstance(exc, TransientError), '400 是永久错误，不应归为可重试'
+    assert bad['n'] == 1 and slept == [], '400 不应重试也不应等待'
+
+    slept.clear()
+    down = {'n': 0}
+
+    def down_post(url: str, **kwargs: Any) -> Any:
+        down['n'] += 1
+        return FakeResp(429)
+
+    emb_down = DashScopeEmbedder(api_key='test', retry=RetryPolicy(sleep=slept.append), transport=down_post)
+    try:
+        emb_down.embed(['你好'])
+        raise AssertionError('持续 429 应在重试用尽后抛错')
+    except RuntimeError as exc:
+        assert isinstance(exc, TransientError) and '重试 3 次仍失败' in str(exc), str(exc)
+    assert down['n'] == 3 and slept == [0.5, 1.0], '三次用尽只等两次，末次失败后不再空等'
+
+    slept.clear()
+    slow = {'n': 0}
+
+    def slow_post(url: str, **kwargs: Any) -> Any:
+        slow['n'] += 1
+        if slow['n'] == 1:
+            raise httpx.ReadTimeout('timed out')
+        return FakeResp(200)
+
+    emb_slow = DashScopeEmbedder(api_key='test', retry=RetryPolicy(sleep=slept.append), transport=slow_post)
+    assert emb_slow.embed(['你好']) == [[0.1, 0.2]] and slow['n'] == 2 and slept == [0.5], '读超时应重试一次后成功'
+
+    class DownEmbedder(HashingEmbedder):
+        def embed(self, texts: list[str], kind: str = 'document') -> list[list[float]]:
+            raise TransientError('embedding 请求失败 HTTP 429')
+
+    llm_calls = {'n': 0}
+
+    def llm_forbidden(messages: list[dict[str, str]]) -> str:
+        llm_calls['n'] += 1
+        return '不应被调用'
+
+    down_index = RagIndex(DownEmbedder(), index.store, index.docs)
+    degraded = answer_with_rag(down_index, '哪款键盘适合办公', llm=llm_forbidden)
+    assert degraded.answer.startswith('【检索暂时不可用】') and llm_calls['n'] == 0, '检索失败应回可读话术且不调 LLM'
+    assert degraded.citations == [] and degraded.notes.startswith('检索失败降级'), degraded.notes
+    ok_again = answer_with_rag(index, '哪款键盘适合办公', llm=lambda m: '正常回答 [1]')
+    assert ok_again.answer == '正常回答 [1]', '降级后正常路径应不受影响'
+    print('[14] 重试退避：429/503 后第三次成功（等 0.5s、1.0s）；400 重试 0 次；429 连败 3 次用尽即抛；超时重试 1 次成功；检索失败降级不调 LLM')
+
+    print('=== RAG 自测通过：切分 + 建库 + 召回 + 重排 + 拼接 + 端到端问答 + 空召回兜底 + 增量入库 + 失败重试退避 ===')
     return 0
 
 
