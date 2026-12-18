@@ -159,6 +159,7 @@ python scripts/make_pdf_corpus.py
 - 12/15：`graphrag_min_demo` 规则抽取三处真实缺陷 —— 政策行数字串号（抽出过「8715天」）、PDF 品类质保表整句丢弃（扩展坞类 / 包类无政策）、故障实体完全缺失。
 - 12/16：`graphrag_min_demo` 补「图路径事实」——复合问题（故障 + 质保 / 换新意图）在上下文开头附 `【图关系事实】`（`policy_intents` + `policy_facts`）；补「各类别 belongs_to 全品类」覆盖面边，让换新政策可达；修 `rag_retriever.build_context` 截断时多出 3 字符的预算偏差（预算 120 实测 123 → 严格 ≤ 120）。图规模 26 关系（原 21，+5 条类别→全品类），自测 19 → 23 组。详见 `notes/2026-12-16_graph-path-facts.md`。
 - 12/17：`rag_retriever` 补**增量入库** —— `build_index(..., index_path=..., incremental=True)` 按文档 sha256 指纹比对，未变文档复用旧块与旧向量（embedding 0 次调用），改动文档只重embed该篇，删除文档即移除；`VectorStore.save/load_with_meta` 落盘 meta（向量化器签名 / 切块参数 / 文档指纹），旧索引缺 meta、损坏、切块参数或向量化器不一致时退回全量重建并写 `notes`。默认 `incremental=False`，旧调用行为不变。自测 10 → 13 组。详见 `notes/2026-12-17_incremental-index.md`。
+- 12/18：`rag_retriever` 补**失败重试退避** —— `DashScopeEmbedder.embed` 每批请求遇 429 / 5xx 或 httpx 超时、网络错误时归为 `TransientError`，按 `RetryPolicy`（默认 3 次，0.5s → 1.0s 指数退避，封顶 4s）重试，400/401 等永久错误当场抛不重试；`answer_with_rag` 检索阶段抛错降级为「【检索暂时不可用】…」且不调 LLM，不再整轮抛错。`transport` / `sleep` 可注入，自测 13 → 14 组。详见 `notes/2026-12-18_retry-backoff.md`。
 
 ## 已知边界与遗留
 
@@ -168,5 +169,5 @@ python scripts/make_pdf_corpus.py
 - **真实 LLM / embedding 端到端未持续验证**：自测以离线假 LLM 断言为主；`--ask` 在无密钥环境只跑通「检索正常 + 生成兜底」分支。
 - 产品推荐为本地静态目录，未接产品库 / 知识库；下单 `create_order` 为本地占位，未接库存 / 支付 / 订单创建。
 - 工具异常只做文本兜底，未接自动重试、人工坐席降级或排队队列。
-- RAG 侧技术债：短块抢占 top1（`#0` 目录导语）、块内跨小节混杂（`#9`）、无 MMR 去冗余。详见 `docs/rag-module.md` 第八节。（`build_context` 的 ±3 字符预算偏差已于 2026-12-16 修复；无增量入库已于 2026-12-17 修复，需显式传 `incremental=True`。）
+- RAG 侧技术债：短块抢占 top1（`#0` 目录导语）、块内跨小节混杂（`#9`）、无 MMR 去冗余。详见 `docs/rag-module.md` 第八节。（`build_context` 的 ±3 字符预算偏差已于 2026-12-16 修复；无增量入库已于 2026-12-17 修复，需显式传 `incremental=True`；检索/向量化失败无重试退避已于 2026-12-18 修复。）
 - 早期 MCP Inspector 截图仅存于本地，未随本仓库入库。
