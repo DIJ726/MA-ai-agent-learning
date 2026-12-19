@@ -48,8 +48,10 @@ BETA_GRAPH = 0.30
 #: 默认跳数。1 跳只到「类别」，拿不到政策；2 跳才到「质保 N 个月」。自测 #11 固定这一点。
 DEFAULT_HOPS = 2
 
-#: 够不够格回答的分数下限。实测（本库 22 块）：真问题 top1 0.42~0.54，
-#: 与商品无关的问题（「量子计算机价格」「今天天气」）最高 0.229，0.30 落在两边缝里。
+#: 够不够格回答的分数下限。2026-12-19 分节切块后在全量 33 块上复测：能链上实体的真问题
+#: top1 0.30~0.71（低端是「换新政策」0.304），与商品无关的问题最高 0.295（「怎么开电子专票」），
+#: 0.30 仍落在缝里但缝隙很窄（0.295 对 0.304）；无实体可链的「质保多久 / 顺丰几天到 / 发票怎么开」
+#: 退回纯向量后 0.284~0.294，会被阈值挡下——这是已知边界，不是回归。
 #: 注意这是本项目三分项口径下的经验值，换语料或换权重都要重新量。
 MIN_SCORE = 0.30
 
@@ -488,12 +490,27 @@ def link_entities(query: str, graph: KnowledgeGraph) -> list[str]:
 
 def graph_expand(graph: KnowledgeGraph, seeds: list[str],
                  hops: int = DEFAULT_HOPS) -> dict[str, tuple[int, list[str]]]:
-    '''多 seed 邻域合并，同一实体取最近跳数与其对应路径。'''
+    '''多 seed 邻域合并，同一实体取最近跳数与其对应路径。
+
+    belongs_to 边方向是「产品 -> 类别」，只顺着走时类别种子到不了旗下产品，产品块拿不到
+    邻近度加分（问「内胆包怎么选尺寸」只链到「包类」，干净的「## 笔记本内胆包」块反而
+    低于政策的 PDF 块，2026-12-19 实测 0.222 对 0.257）。这里对类别种子补一步
+    「类别 -> 成员产品」的逆向成员展开（记 1 跳），其余关系仍按有向走。
+    '''
     merged: dict[str, tuple[int, list[str]]] = {}
     for seed in seeds:
         for name, (dist, path) in graph.neighbors(seed, hops=hops).items():
             if name not in merged or dist < merged[name][0]:
                 merged[name] = (dist, path)
+    for seed in seeds:
+        entity = graph.entities.get(seed)
+        if not entity or entity.kind != 'category':
+            continue
+        for rel in graph.relations:
+            if (rel.label == 'belongs_to' and rel.tail == seed
+                    and graph.entities[rel.head].kind == 'product'):
+                if rel.head not in merged or merged[rel.head][0] > 1:
+                    merged[rel.head] = (1, [rel.head + ' -belongs_to-> ' + seed])
     return merged
 
 
@@ -704,7 +721,8 @@ def main() -> int:
         print('skipped ' + str(skipped))
         return 0
 
-    # 自测固定用 CORE_DOCS 两份 md：图建在 W6 周六量化过的 22 块上，断言才有确定含义。
+    # 自测固定用 CORE_DOCS 两份 md：图建在分节切块后的 16 块上（2026-12-19 前是线性切块的
+    # 22 块），断言才有确定含义。
     # 目录里多一份 PDF 就让 top1 换人，那是语料变化，不是代码回归。
     docs = load_core_docs()
     index = build_graph_index(docs)
@@ -734,7 +752,7 @@ def main() -> int:
     qvec = index.embedder.embed(['显示器支架保修几个月'], 'query')[0]
     mine = sorted([(_cos(v, qvec), c.chunk_id) for c, v in zip(index.chunks, index.vectors)],
                   key=lambda t: (-t[0], t[1]))
-    theirs = [(h.score, h.chunk.chunk_id) for h in baseline.store.search(qvec, top_k=22)]
+    theirs = [(h.score, h.chunk.chunk_id) for h in baseline.store.search(qvec, top_k=len(baseline.store))]
     assert [c for _, c in mine[:6]] == [c for _, c in theirs[:6]], '余弦顺序应与 VectorStore 一致'
     print('[4] 与 VectorStore 一致，前 3 名 ' + str([c for _, c in mine[:3]]))
 
@@ -756,23 +774,28 @@ def main() -> int:
     assert two['质保6个月'][0] == 2, '政策跳数应为 2'
     assert two['质保6个月'][1], '多跳应留路径'
 
-    # [8] 核心增益：传统 RAG 的 top1 是错块，图增强把正确对拉进 top3
+    # [8] 图增强加分：传统 RAG 的 top1 已是正确的「显示器支架」产品块（2026-12-19 分节切块后
+    # 修复了原先 top1 错到扩展坞块的问题），图增强把它的分数从 0.359 抬到 0.551；
+    # 售后政策块（pdf#5 / pdf#6）也进入 top3。
     naive = naive_retrieve(index, '显示器支架保修几个月', top_n=3)
     graph, diag = graph_retrieve(index, '显示器支架保修几个月', top_n=3)
     print('[8] 传统 ' + str([h.chunk.chunk_id for h in naive]) + ' / 图增强 '
           + str([h.chunk.chunk_id for h in graph]))
-    assert naive[0].chunk.chunk_id == 'product-catalog.md#6', '传统 RAG top1 应为扩展坞块（已知缺陷）'
+    assert naive[0].chunk.chunk_id == 'product-catalog.md#4', '传统 RAG top1 应是显示器支架产品块'
     ids = [h.chunk.chunk_id for h in graph]
-    assert 'product-catalog.md#7' in ids and 'product-catalog.md#10' in ids, '图增强应含产品块与售后块'
+    assert ids[0] == 'product-catalog.md#4', '图增强 top1 仍应是显示器支架产品块'
+    assert graph[0].score > naive[0].score, '图增强应抬高正确产品块的分'
+    assert 'product-catalog.md#7' in ids, '图增强应带回售后块'
 
-    # [9] 换新类问题：传统 top1 是导语块，图增强要带出售后块
+    # [9] 换新类问题：切块修复后传统 top1 是 K87 产品块；图增强把分数抬上去并带出售后块
+    # （键盘类 belongs_to 全品类 → 15天质量问题换新）。
     naive9 = naive_retrieve(index, 'K87 键盘坏了能换新吗', top_n=3)
     graph9, diag9 = graph_retrieve(index, 'K87 键盘坏了能换新吗', top_n=3)
     ids9 = [h.chunk.chunk_id for h in graph9]
     print('[9] 传统 ' + str([h.chunk.chunk_id for h in naive9]) + ' / 图增强 ' + str(ids9))
-    assert naive9[0].chunk.chunk_id == 'product-catalog.md#0', '传统 RAG top1 应为导语块（已知缺陷）'
-    assert 'product-catalog.md#10' in ids9, '图增强应带回售后块'
-    assert any(c in ids9 for c in ('product-catalog.md#1', 'product-catalog.md#2')), '应含 K87 产品块'
+    assert naive9[0].chunk.chunk_id == 'product-catalog.md#1', '传统 RAG top1 应是 K87 产品块'
+    assert 'product-catalog.md#7' in ids9, '图增强应带回售后块'
+    assert 'product-catalog.md#1' in ids9 and graph9[0].score > naive9[0].score, '图增强应抬高 K87 产品块的分'
 
     # [10] 无实体可链时退回纯向量，并显式标注
     noent, diag10 = graph_retrieve(index, '今天天气怎么样', top_n=3)
@@ -832,7 +855,7 @@ def main() -> int:
           + str(len(budget['citations'])) + ' 条')
 
     # ---- 以下在全量语料（含售后手册 PDF）上验证 12/15 修的三处抽取缺陷 ----
-    # 上面 [1]~[15] 跑的是 CORE_DOCS 基线，故意不含 PDF：那是 W6 周日量化过的 22 块，
+    # 上面 [1]~[15] 跑的是 CORE_DOCS 基线，故意不含 PDF：那是分节切块后的 16 块，
     # 断言数字必须能复现。凡「PDF 才有的东西」的断言一律放到全量语料这一段。
     full_docs, full_skipped = load_knowledge_base()
     full = build_graph_index(full_docs)
