@@ -18,6 +18,9 @@ Embedding→召回→重排→拼接 → 接入产品知识库」。周三时间
 RuntimeError 并提示改用同名 .md；PDF 文本层的康熙部首在载入时归一化回汉字。
 DashScope embedding 的限流 / 超时 / 5xx 按 RetryPolicy 指数退避重试（2026-12-18 加），
 400 类永久错误不重试；检索阶段失败降级为可读话术，不再整轮抛错。
+切块按 Markdown 标题硬切小节（2026-12-19 改）：块不跨小节，不再出现块首挂 A 节标题、
+正文混进 B 节的错配；无标题文档（PDF）仍整篇线性切块；切块规则版本记进索引 meta，
+旧规则索引开增量会退回全量重建。
 
 离线自测：python rag_retriever.py
 真实问答：python rag_retriever.py --ask 哪款键盘适合办公
@@ -52,6 +55,9 @@ _DOC_SUFFIXES = ('.md', '.txt', '.pdf')
 #: 自测基线语料：固定的两份 Markdown。自测刻意不做目录扫描——否则 data/knowledge/ 里
 #: 多一个文件就会把已量化的断言掀翻（2026-12-14 加 PDF 语料时踩到过）。
 CORE_DOCS = ('agent-guide.md', 'product-catalog.md')
+#: 切块规则版本，写进索引 meta。规则一改就递增：2026-12-19 从整篇线性切块改成按小节硬切
+#: （section-v2），旧索引里按旧规则切出的块不能因为「指纹一样」就被增量复用。
+CHUNKER_VERSION = 'section-v2'
 # 康熙部首（U+2F00–U+2FDF）与 CJK 部首补充（U+2E80–U+2EFF）：字库里这两个区段的字形
 # 和对应汉字共用轮廓，浏览器打印中文 PDF 时文本层会落成部首码位（支→⽀、手→⼿）。
 # 用 chr() 拼字符类而不用转义写法：与上面的 _CJK_LO 一致，也避免源码里出现反斜杠转义。
@@ -116,12 +122,60 @@ def _normalize(text: str) -> str:
     return (text or '').replace(chr(13) + NL, NL).replace(chr(13), NL).strip()
 
 
+def _split_sections(normalized: str) -> list[tuple[str, str]]:
+    '''按 Markdown 标题把正文切成 [(所属标题, 小节正文)]；无标题的文档（如 PDF）整体作为一节。
+
+    小节边界是硬边界：标题行起、下一个标题行前止。切块不跨小节，避免「块首挂 A 小节
+    标题、正文混进 B 小节」的错配（2026-12-19 修；旧实现整篇线性切块会跨节）。
+    '''
+    heads = [(m.start(), m.group(0).strip()) for m in _HEADING_RE.finditer(normalized)]
+    if not heads:
+        return [('', normalized)] if normalized.strip() else []
+    sections: list[tuple[str, str]] = []
+    pre = normalized[:heads[0][0]].strip()
+    if pre:
+        sections.append(('', pre))
+    for i, (pos, title) in enumerate(heads):
+        end = heads[i + 1][0] if i + 1 < len(heads) else len(normalized)
+        sections.append((title, normalized[pos:end].strip()))
+    return sections
+
+
+def _chunk_span(span: str, heading: str, chunk_size: int, overlap: int) -> list[tuple[str, str]]:
+    '''把单个小节的正文切成 [(正文, 小节标题)]：句末优先、重叠回退到行首，规则与原线性切块一致。'''
+    breaks = [m.end() for m in _BREAK_RE.finditer(span)]
+    pieces: list[tuple[str, str]] = []
+    start, total = 0, len(span)
+    while start < total:
+        end = min(start + chunk_size, total)
+        if end < total:
+            floor = start + max(1, int(chunk_size * 0.6))  # 只在块长 60% 之后找句末，避免块过碎
+            candidates = [b for b in breaks if floor <= b <= end]
+            if candidates:
+                end = max(candidates)
+        body = span[start:end].strip()
+        if body:
+            pieces.append((body, heading))
+        if end >= total:
+            break
+        prev_start = start
+        start = max(start + 1, end - overlap)
+        # 回退到行首，避免下一块从半截行开头（重叠变长几字符，换可读性）
+        nl = span.rfind(NL, 0, start)
+        if nl != -1 and start - nl <= 50 and nl + 1 > prev_start:
+            start = nl + 1
+        while start < total and span[start] in (' ', NL, chr(9)):
+            start += 1
+    return pieces
+
+
 def chunk_text(text: str, chunk_size: int = 180, overlap: int = 60,
                doc_id: str = 'doc') -> list[Chunk]:
-    '''按字符长度切块：优先在句末断开，相邻块保留 overlap 字符重叠，块首补所属小节标题。
+    '''按小节 + 字符长度切块：先在 Markdown 标题处硬切小节，小节内再按字符长度断句、重叠。
 
-    overlap 是为了避免关键句被切断后两边都召回不全；标题补全是为了让从半截小节开始的块
-    不丢失上下文（例如只写「- 售价：¥329.00」却不知道是哪个产品）。
+    小节内优先在句末断开，相邻块保留 overlap 字符重叠；续块块首补所属小节标题，避免
+    只写「- 售价：¥329.00」却不知道是哪个产品。小节本身不超过 chunk_size 时整节成一块，
+    不会被前后小节截胡；续块仍受 chunk_size 限制。无标题文档（PDF）退化为整篇线性切块。
 
     Raises:
         ValueError: chunk_size 非正，或 overlap 不在 [0, chunk_size) 区间。
@@ -135,37 +189,9 @@ def chunk_text(text: str, chunk_size: int = 180, overlap: int = 60,
     if not normalized:
         return []
 
-    breaks = [m.end() for m in _BREAK_RE.finditer(normalized)]
-    heads = [(m.start(), m.group(0).strip()) for m in _HEADING_RE.finditer(normalized)]
     pieces: list[tuple[str, str]] = []
-    start, total = 0, len(normalized)
-    while start < total:
-        end = min(start + chunk_size, total)
-        if end < total:
-            floor = start + max(1, int(chunk_size * 0.6))  # 只在块长 60% 之后找句末，避免块过碎
-            candidates = [b for b in breaks if floor <= b <= end]
-            if candidates:
-                end = max(candidates)
-        body = normalized[start:end].strip()
-        if body:
-            heading = ''
-            for pos, title in heads:
-                if pos < start:
-                    heading = title
-                elif pos < end:
-                    heading = heading or title
-                    break
-            pieces.append((body, heading))
-        if end >= total:
-            break
-        prev_start = start
-        start = max(start + 1, end - overlap)
-        # 回退到行首，避免下一块从半截行开头（重叠变长几字符，换可读性）
-        nl = normalized.rfind(NL, 0, start)
-        if nl != -1 and start - nl <= 50 and nl + 1 > prev_start:
-            start = nl + 1
-        while start < total and normalized[start] in (' ', NL, chr(9)):
-            start += 1
+    for heading, span in _split_sections(normalized):
+        pieces.extend(_chunk_span(span, heading, chunk_size, overlap))
 
     out: list[Chunk] = []
     for i, (body, heading) in enumerate(pieces):
@@ -478,6 +504,8 @@ def _incremental_blocker(old_meta: dict[str, Any], old_store: VectorStore, emb: 
         return '旧索引没有文档指纹（旧版本写的）'
     if old_meta.get('embedder') != _embedder_signature(emb):
         return '向量化器不同：旧 ' + str(old_meta.get('embedder')) + ' ≠ 新 ' + _embedder_signature(emb)
+    if old_meta.get('chunker') != CHUNKER_VERSION:
+        return ('切块规则版本不同：旧 ' + str(old_meta.get('chunker')) + ' ≠ 新 ' + CHUNKER_VERSION)
     if old_meta.get('chunk_size') != chunk_size or old_meta.get('overlap') != overlap:
         return ('切块参数不同：旧 ' + str(old_meta.get('chunk_size')) + '/' + str(old_meta.get('overlap'))
                 + ' ≠ 新 ' + str(chunk_size) + '/' + str(overlap))
@@ -552,7 +580,7 @@ def build_index(documents: dict[str, str], embedder: Any = None, chunk_size: int
     index = RagIndex(emb, store, docs, notes)
     if target is not None:
         meta = {'embedder': _embedder_signature(emb), 'chunk_size': chunk_size,
-                'overlap': overlap, 'fingerprints': fingerprints}
+                'overlap': overlap, 'chunker': CHUNKER_VERSION, 'fingerprints': fingerprints}
         store.save(target, meta=meta)
     return index
 
@@ -691,17 +719,23 @@ def main() -> int:
     guide = load_document(KNOWLEDGE_DIR / 'agent-guide.md')
     catalog = load_document(KNOWLEDGE_DIR / 'product-catalog.md')
 
-    # 1 切分：块数、序号连续、正文长度受限、重叠生效、标题补全
+    # 1 切分：按小节硬切（每块只含一个标题行、不跨节），序号连续，正文长度受限，
+    # 小节内重叠生效，续块补所属小节标题
     chunks = chunk_text(guide, chunk_size=180, overlap=60, doc_id='agent-guide')
     plain = chunk_text(guide, chunk_size=180, overlap=0, doc_id='agent-guide')
     assert chunks, '切分不应为空'
     assert [c.index for c in chunks] == list(range(len(chunks))), '块序号应从 0 连续'
     assert all(c.chunk_id == 'agent-guide#' + str(i) for i, c in enumerate(chunks)), 'chunk_id 应为 文档#序号'
     assert max(c.meta['chars'] for c in chunks) <= 180, '单块正文不应超过 chunk_size'
-    assert sum(len(c.text) for c in chunks) > len(_normalize(guide)), '有重叠时总字数应超过原文'
+    assert all(sum(1 for line in c.text.split(NL) if line.startswith('#')) <= 1 for c in chunks), '每块至多一个标题行，不应跨小节'
+    assert all(c.meta['heading'] and c.text.startswith(c.meta['heading']) for c in chunks), '每块应以所属小节标题开头'
     assert sum(c.meta['chars'] for c in plain) <= len(_normalize(guide)), '无重叠时正文总字数不应超过原文'
-    assert any(c.meta['heading'] for c in chunks), '跨小节的块应带所属小节标题'
-    print('[1] 切分 ' + str(len(chunks)) + ' 块（无重叠 ' + str(len(plain)) + ' 块），正文上限 180，重叠与标题补全生效')
+    small = chunk_text(guide, chunk_size=120, overlap=40, doc_id='agent-guide')
+    assert len(small) > len(chunks), 'chunk_size 调小应切出更多块'
+    assert sum(c.meta['chars'] for c in small) > len(_normalize(guide)), '小节内切多块时重叠应生效'
+    assert all(c.text.startswith(c.meta['heading']) for c in small), '续块应补所属小节标题'
+    print('[1] 切分 ' + str(len(chunks)) + ' 块（小节硬切，均为单节整块；chunk_size=120 时 ' + str(len(small))
+          + ' 块），正文上限 180，小节内重叠与标题补全生效')
 
     # 2 建库 + 维度校验 + 空库检索
     documents = {'agent-guide.md': guide, 'product-catalog.md': catalog}
@@ -884,7 +918,8 @@ def main() -> int:
     assert any('移除 1 篇' in n for n in shrunk.notes), shrunk.notes
     print('[12] 增量入库：零变更 embed 0 次；改 1 篇只 embed ' + str(e3.texts) + ' 块；删 1 篇移除生效，均与全量重建一致')
 
-    # 13 增量退回全量：切块参数变了 / 向量化器换了，旧向量不能复用，要明确退回并写原因。
+    # 13 增量退回全量：切块参数变了 / 向量化器换了 / 旧索引是旧切块规则切的，旧向量不能复用，
+    # 要明确退回并写原因。
     e5 = CountingEmbedder()
     resized = build_index({'product-catalog.md': catalog2}, embedder=e5, index_path=inc_path,
                           chunk_size=120, overlap=40, incremental=True)
@@ -895,6 +930,18 @@ def main() -> int:
     switched = build_index({'product-catalog.md': catalog2}, embedder=e6, index_path=inc_path, incremental=True)
     assert e6.texts == len(switched.store), '向量化器换了应全量重建'
     assert any('向量化器不同' in n and '退回全量重建' in n for n in switched.notes), switched.notes
+    legacy_chunker = Path('/tmp/rag_index_oldchunker_selftest.json')
+    e8 = CountingEmbedder()
+    build_index({'product-catalog.md': catalog2}, embedder=e8, index_path=legacy_chunker)
+    payload_old = json.loads(legacy_chunker.read_text(encoding='utf-8'))
+    payload_old['meta'].pop('chunker', None)
+    legacy_chunker.write_text(json.dumps(payload_old, ensure_ascii=False), encoding='utf-8')
+    e9 = CountingEmbedder()
+    rechunked = build_index({'product-catalog.md': catalog2}, embedder=e9, index_path=legacy_chunker,
+                            incremental=True)
+    assert e9.texts == len(rechunked.store), '旧切块规则切出的索引应退回全量重建'
+    assert any('切块规则版本不同' in n and '退回全量重建' in n for n in rechunked.notes), rechunked.notes
+    assert len(rechunked.store) == len(build_index({'product-catalog.md': catalog2}).store), '退回全量后条数应与全量一致'
     corrupt = Path('/tmp/rag_index_corrupt_selftest.json')
     corrupt.write_text('{not json', encoding='utf-8')
     e7 = CountingEmbedder()
@@ -902,7 +949,7 @@ def main() -> int:
     assert e7.texts == len(recovered.store), '坏索引应退回全量重建'
     assert any('无法读取' in n for n in recovered.notes), recovered.notes
     assert len(recovered.store) == len(build_index({'product-catalog.md': catalog2}).store), '退回全量后结果应完整'
-    print('[13] 增量兜底：切块参数变 / 换向量化器 / 索引损坏 三种情况均退回全量重建并写明原因')
+    print('[13] 增量兜底：切块参数变 / 换向量化器 / 旧切块规则 / 索引损坏 四种情况均退回全量重建并写明原因')
 
     # 14 失败重试退避：embedding 遇 429/5xx/超时按 0.5s→1.0s 退避重试（用注入的 sleep 记录，离线零等待），
     # 400 不重试；三次用尽不再空等；检索阶段失败降级为可读话术且不调 LLM。
