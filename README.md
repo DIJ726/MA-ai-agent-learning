@@ -13,6 +13,7 @@
 | W4 | MCP Server / Client、订单数据库桥接、知识库资源 | `mcp_hello_server.py`、`mcp_order_server.py`、`mcp_knowledge_server.py`、`mcp_db_tool.py`、`mcp_client.py` |
 | W5 | LangGraph 状态机工作流编排 | `langgraph_min_graph.py`、`langgraph_intent_routing.py`、`langgraph_customer_service.py` |
 | W6 | CrewAI 多智能体骨架、RAG 知识库检索、GraphRAG 对照、PDF 语料接入 | `crew_min_crew.py`、`crew_review_rework.py`、`crew_agent_tooluse.py`、`rag_retriever.py`、`langgraph_rag_service.py`、`graphrag_min_demo.py`、`scripts/make_pdf_corpus.py` |
+| W7（顺延） | 原文主题：A2A 协议 + 全栈工程化部署；实际只做了周日可观测 + 最小部署骨架 | `observability.py`、`agent_api.py`、`Dockerfile`、`docker-compose.yml`、`.dockerignore` |
 
 ## 目录结构
 
@@ -20,6 +21,9 @@
 .
 ├── rag_retriever.py                # W6 切块 / 向量化 / 向量库 / 召回 / 重排 / 上下文拼接
 ├── langgraph_rag_service.py        # W6 检索作为独立节点的客服工作流（意图路由 + 未命中不调 LLM）
+├── observability.py                # W7 可观测：结构化 JSON 日志 / 调用链 Trace·Span / token 成本计量
+├── agent_api.py                    # W7 FastAPI 最小 REST（/health /chat /traces /metrics）+ 鉴权 + 异常兜底
+├── Dockerfile / docker-compose.yml / .dockerignore   # W7 部署骨架（只过语法自检，未实际构建运行）
 ├── graphrag_min_demo.py            # W6 规则建图 + 实体链接 + 2 跳扩展（传统 RAG 对照 demo）
 ├── crew_min_crew.py                # W6 Agent/Task/Crew 最小骨架
 ├── crew_review_rework.py           # W6 评审 + 返工回路
@@ -131,8 +135,18 @@ python rag_retriever.py
 python langgraph_rag_service.py
 python graphrag_min_demo.py --compare
 
+# W7 可观测 + FastAPI 最小接口（均为离线自测：假 LLM / 假工具 / 离线哈希向量，不读密钥、不发真实 HTTP）
+python observability.py
+python agent_api.py
+
+# 起真实服务（需 .env 的 DASHSCOPE_API_KEY；默认只监听 127.0.0.1:8000，API_ACCESS_KEY 非空才开鉴权）
+python agent_api.py --serve
+
 # 重建 PDF 语料（需要 chromium；产物被 .gitignore 排除）
 python scripts/make_pdf_corpus.py
+
+# 容器（本机需先装 Docker；截至 2026-12-20 尚未实际构建运行）
+docker compose up --build
 ```
 
 - 默认真实路径：分类 / 闲聊走 `chat_with_llm`，工具分派走 `tools.execute_tool`；需在 `.env` 配置 `DASHSCOPE_API_KEY`。
@@ -153,7 +167,7 @@ python scripts/make_pdf_corpus.py
 
 ## W7 进度
 
-计划原文（W7 段）所在桌面自 12/11 起离线，主题与逐日待办一直读不到，因此按「不凭主题名推断排期」的口径，改成逐日关闭已量化的遗留缺口：
+计划原文（W7 段）所在桌面自 12/11 起离线，直到 **12/20 桌面恢复在线才第一次读到原文**：W7（12/14–12/20）主题是「A2A 协议 + 全栈工程化部署」（周一双 Agent A2A、周三 FastAPI 封装、周四鉴权·流式·异常、周五 Docker、周六前端、周日可观测 + 一键 compose）。因此 12/14–12/19 实际做的是逐日关闭已量化的 RAG 遗留缺口，**不属于 W7 原文待办**；周一至周六原文待办全部欠账，W7 按计划「检查点不过就顺延」整体顺延。
 
 - 12/14：W6 检查点②（PDF 检索增强）补齐 —— 装 `pypdf`、加 PDF 语料生成脚本、修康熙部首归一化。
 - 12/15：`graphrag_min_demo` 规则抽取三处真实缺陷 —— 政策行数字串号（抽出过「8715天」）、PDF 品类质保表整句丢弃（扩展坞类 / 包类无政策）、故障实体完全缺失。
@@ -161,6 +175,7 @@ python scripts/make_pdf_corpus.py
 - 12/17：`rag_retriever` 补**增量入库** —— `build_index(..., index_path=..., incremental=True)` 按文档 sha256 指纹比对，未变文档复用旧块与旧向量（embedding 0 次调用），改动文档只重embed该篇，删除文档即移除；`VectorStore.save/load_with_meta` 落盘 meta（向量化器签名 / 切块参数 / 文档指纹），旧索引缺 meta、损坏、切块参数或向量化器不一致时退回全量重建并写 `notes`。默认 `incremental=False`，旧调用行为不变。自测 10 → 13 组。详见 `notes/2026-12-17_incremental-index.md`。
 - 12/18：`rag_retriever` 补**失败重试退避** —— `DashScopeEmbedder.embed` 每批请求遇 429 / 5xx 或 httpx 超时、网络错误时归为 `TransientError`，按 `RetryPolicy`（默认 3 次，0.5s → 1.0s 指数退避，封顶 4s）重试，400/401 等永久错误当场抛不重试；`answer_with_rag` 检索阶段抛错降级为「【检索暂时不可用】…」且不调 LLM，不再整轮抛错。`transport` / `sleep` 可注入，自测 13 → 14 组。详见 `notes/2026-12-18_retry-backoff.md`。
 - 12/19（周六）：`rag_retriever.chunk_text` 改为**按 Markdown 标题硬切小节**（技术债 #2）并做周末检查点核对。旧实现整篇线性切块，块会跨两节：`product-catalog.md#9` 块首挂「耳机支架」标题、正文却是内胆包选购；问「售后质保」top1 是挂「笔记本内胆包」标题的 `#10` 0.512。现在小节内再按 180 字符断句、续块补小节标题，块不跨节；core 22 → 16 块，全库 39 → 33 块。自测 [1] 加断言「每块至多一个标题行、以所属标题开头」；索引 meta 加 `chunker: section-v2`，旧切块规则的索引开增量退回全量（[13] 加第 4 种退回）；`graphrag_min_demo` 同步重算块 id 与阈值口径（core 16 块），并补「类别种子 → 成员产品」逆向 1 跳展开（修「内胆包怎么选尺寸」产品块拿不到邻近度加分）。自测仍 14 / 14 / 23 组，全部通过。详见 `notes/2026-12-19_section-aware-chunking.md`。
+- 12/20（周日）：新增 `observability.py`（结构化 JSON 日志 / 调用链 Trace·Span / token 成本计量，8 组离线自测）与 `agent_api.py`（FastAPI 最小 REST：`/health` `/chat` `/traces` `/metrics` + `X-API-Key` 鉴权 + 400/401/422/500 统一 JSON 兜底 + 请求级 Trace 中间件，11 组离线自测）；补 `Dockerfile`、`docker-compose.yml`、`.dockerignore`，`requirements.txt` 登记 `fastapi` / `uvicorn` / `pypdf`。真起 uvicorn 验证 `/health` 200 + `--healthcheck` 退出码 0。**未执行 `docker compose up`**（Windows 与云主机均无 Docker 引擎），容器文件只过 YAML / 结构静态自检。详见 `notes/2026-12-20_observability-and-deploy.md`。
 
 ## W7 检查点核对（2026-12-19 周六）
 
@@ -178,6 +193,15 @@ python scripts/make_pdf_corpus.py
   - [~] W6 检查点③ 博客发布：`blog/2026-12-13_rag-customer-service-agent.md` 草稿入库，未发平台。
 - 周末回归：`rag_retriever.py` 14 组、`langgraph_rag_service.py` 14 组、`graphrag_min_demo.py` 23 组、W5 客服 13 例、crew 三件套均 exit 0。
 
+## W7 计划原文与最终核对（2026-12-20 周日）
+
+12/20 读到计划原文后补记：上节（12/19）是当时读不到原文、只能对照仓库缺口做的中途核对，**不等于 W7 原文检查点**。按原文最终核对：
+
+- [ ] 两个 Agent 通过 A2A 完成一次任务委派 —— 未做（周一 / 周二待办欠账）。
+- [ ] FastAPI 接口 + 前端页面 + docker-compose.yml 一键启动成功 —— 未达成：FastAPI 最小接口离线自测通过、compose 文件已写；但无前端页面，且 `docker compose up` 未实际运行（两环境均无 Docker 引擎）。
+- [ ] 录一段 Demo 视频/GIF —— 未做。
+- 结论：W7 检查点 0/3，**W7 顺延**，不判定达成；欠账清单见 `notes/2026-12-20_observability-and-deploy.md` 第 6 节。
+
 ## 已知边界与遗留
 
 - **PDF 语料依赖 chromium**：PDF 是生成物、不入库，重建要本机有 `chromium` / `chrome`；换机器或字体不同，文本层可能带康熙部首（载入侧已做归一化兜底）。
@@ -188,3 +212,6 @@ python scripts/make_pdf_corpus.py
 - 工具异常只做文本兜底，未接自动重试、人工坐席降级或排队队列。
 - RAG 侧技术债：无 MMR 去冗余（#4）、实体消歧弱（#6，型号类仍可能误链）、阈值缝隙窄且 GraphRAG 权重未按新块重调（#8，`MIN_SCORE=0.30` 两侧是 0.295 与 0.304）。详见 `docs/rag-module.md` 第八节。（块内跨小节混杂已于 2026-12-19 分节硬切修复；短块抢占 top1 原证据 12/19 复测不复现；`build_context` ±3 偏差 12-16 修；无增量入库 12-17 修，需显式传 `incremental=True`；检索/向量化失败重试退避 12-18 修。）
 - 早期 MCP Inspector 截图仅存于本地，未随本仓库入库。
+- **可观测是进程内自研轻量实现，不是 OpenTelemetry**：不跨进程传播 trace 上下文、日志不落盘轮转；多实例部署需接 OTel / 日志采集器。`agent_api` 的 token 与费用是 `token_cost.estimate_tokens` 本地粗估（Span 标 `estimated=True`），不是官方 usage / 账单。
+- **`docker compose up` 未验证**：`Dockerfile`、`docker-compose.yml`、`.dockerignore` 只做过 YAML 与结构静态自检；两环境均无 Docker 引擎，Windows 上装 Docker Desktop 属系统级安装未擅自执行。`.env` 被 `.dockerignore` 排除，运行时由 compose `env_file` 注入。
+- **`agent_api` 真实路径未端到端验证**：离线自测全部注入假实现；云主机无密钥，Windows 有密钥但仓库停旧提交且未装 fastapi。非流式，无前端页面，无 A2A（均为 W7 顺延项）。
