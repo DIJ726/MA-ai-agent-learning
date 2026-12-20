@@ -1,0 +1,14 @@
+# 不进镜像构建上下文的内容（.env 尤其不能进镜像：密钥只在运行时由 compose env_file 注入）
+.git
+.gitignore
+.dockerignore
+.venv
+__pycache__
+*.pyc
+.env
+.env.*
+*.log
+data/rag_index.json
+docs/screenshots
+blog
+notes
