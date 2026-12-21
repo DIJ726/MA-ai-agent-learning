@@ -33,7 +33,8 @@ from typing import Any
 from mcp import Client
 from mcp.server import MCPServer
 
-BASE_DIR = Path(__file__).resolve().parent
+# 第 8 周迁入 src/：仓库根目录在上一级（data/orders.db 在根目录）
+BASE_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = BASE_DIR / "data" / "orders.db"
 
 server = MCPServer("order-db")

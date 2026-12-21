@@ -11,7 +11,8 @@ import requests
 BASE_URL = "https://ws-ljhpruzo85ykejwp.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
 MODEL_NAME = "qwen-plus"
 TIMEOUT_SECONDS = 30
-ENV_FILE_PATH = Path(__file__).resolve().parent / ".env"
+# 第 8 周迁入 src/：.env 在仓库根目录（上一级）
+ENV_FILE_PATH = Path(__file__).resolve().parent.parent / ".env"
 
 
 def load_api_key(env_file: Path = ENV_FILE_PATH) -> str:

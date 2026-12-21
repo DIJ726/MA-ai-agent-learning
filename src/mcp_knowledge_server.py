@@ -29,7 +29,8 @@ from typing import Any
 from mcp import Client
 from mcp.server import MCPServer
 
-BASE_DIR = Path(__file__).resolve().parent
+# 第 8 周迁入 src/：仓库根目录在上一级（data/knowledge 在根目录）
+BASE_DIR = Path(__file__).resolve().parent.parent
 KNOWLEDGE_DIR = BASE_DIR / "data" / "knowledge"
 GUIDE_MD = KNOWLEDGE_DIR / "agent-guide.md"
 GUIDE_PDF = KNOWLEDGE_DIR / "agent-guide.pdf"

@@ -34,7 +34,8 @@ from chat_with_llm import (
 # ---------------------------------------------------------------------------
 # 常量配置
 # ---------------------------------------------------------------------------
-ENV_FILE_PATH = Path(__file__).resolve().parent / ".env"
+# 第 8 周迁入 src/：.env 在仓库根目录（上一级）
+ENV_FILE_PATH = Path(__file__).resolve().parent.parent / ".env"
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 8766
 REQUEST_TIMEOUT_SECONDS = 30

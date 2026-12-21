@@ -38,7 +38,8 @@ import requests
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
-ENV_FILE_PATH = Path(__file__).resolve().parent / ".env"
+# 第 8 周迁入 src/：仓库根目录在上一级，.env 放在仓库根目录
+ENV_FILE_PATH = Path(__file__).resolve().parent.parent / ".env"
 LLM_MODEL_NAME = "qwen-plus"
 LLM_BASE_URL = "https://maas.qianwenaiapi.com/compatible-mode/v1"
 REQUEST_TIMEOUT_SECONDS = 30

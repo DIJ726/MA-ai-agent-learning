@@ -40,7 +40,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-ROOT = Path(__file__).resolve().parent
+# 第 8 周迁入 src/：仓库根目录在上一级（data/ 在根目录）
+ROOT = Path(__file__).resolve().parent.parent
 KNOWLEDGE_DIR = ROOT / 'data' / 'knowledge'
 DEFAULT_INDEX_PATH = ROOT / 'data' / 'rag_index.json'
 
