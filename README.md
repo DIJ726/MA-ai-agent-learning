@@ -14,32 +14,49 @@
 | W5 | LangGraph 状态机工作流编排 | `langgraph_min_graph.py`、`langgraph_intent_routing.py`、`langgraph_customer_service.py` |
 | W6 | CrewAI 多智能体骨架、RAG 知识库检索、GraphRAG 对照、PDF 语料接入 | `crew_min_crew.py`、`crew_review_rework.py`、`crew_agent_tooluse.py`、`rag_retriever.py`、`langgraph_rag_service.py`、`graphrag_min_demo.py`、`scripts/make_pdf_corpus.py` |
 | W7（顺延） | 原文主题：A2A 协议 + 全栈工程化部署；实际只做了周日可观测 + 最小部署骨架 | `observability.py`、`agent_api.py`、`Dockerfile`、`docker-compose.yml`、`.dockerignore` |
+| W8（进行中） | 项目收尾：目录整理 `src/` `tests/` `docs/` `docker/`、单元测试、发布准备 | `tests/`（pytest 72 例）、`src/`、`docker/` |
+
+注：2026-12-21 起除 `scripts/` 外，全部 `.py` 已迁入 `src/`，表中文件名均位于 `src/`。
 
 ## 目录结构
 
 ```
 .
-├── rag_retriever.py                # W6 切块 / 向量化 / 向量库 / 召回 / 重排 / 上下文拼接
-├── langgraph_rag_service.py        # W6 检索作为独立节点的客服工作流（意图路由 + 未命中不调 LLM）
-├── observability.py                # W7 可观测：结构化 JSON 日志 / 调用链 Trace·Span / token 成本计量
-├── agent_api.py                    # W7 FastAPI 最小 REST（/health /chat /traces /metrics）+ 鉴权 + 异常兜底
-├── Dockerfile / docker-compose.yml / .dockerignore   # W7 部署骨架（只过语法自检，未实际构建运行）
-├── graphrag_min_demo.py            # W6 规则建图 + 实体链接 + 2 跳扩展（传统 RAG 对照 demo）
-├── crew_min_crew.py                # W6 Agent/Task/Crew 最小骨架
-├── crew_review_rework.py           # W6 评审 + 返工回路
-├── crew_agent_tooluse.py           # W6 多智能体混编工具与记忆
-├── langgraph_customer_service.py   # W5 客服工作流主脚本（意图路由 + 工具 + HITL + 兜底）
-├── langgraph_intent_routing.py     # W5 意图识别 → 条件路由骨架
-├── langgraph_min_graph.py          # W5 官方最小图跑通
-├── min_agent.py / tools.py / memory.py   # W3 ReAct 骨架、工具注册表、记忆
-├── mcp_*_server.py / mcp_db_tool.py / mcp_client.py  # W4 MCP 服务与桥接
-├── chat_with_llm.py                # LLM 调用层（chat_completion / chat_json，含重试与兜底）
+├── src/                            # 全部业务代码（扁平模块，顶层绝对导入；2026-12-21 从根目录迁入）
+│   ├── rag_retriever.py            # W6 切块 / 向量化 / 向量库 / 召回 / 重排 / 上下文拼接
+│   ├── langgraph_rag_service.py    # W6 检索作为独立节点的客服工作流（意图路由 + 未命中不调 LLM）
+│   ├── observability.py            # W7 可观测：结构化 JSON 日志 / 调用链 Trace·Span / token 成本计量
+│   ├── agent_api.py                # W7 FastAPI 最小 REST（/health /chat /traces /metrics）+ 鉴权 + 异常兜底
+│   ├── graphrag_min_demo.py        # W6 规则建图 + 实体链接 + 2 跳扩展（传统 RAG 对照 demo）
+│   ├── crew_min_crew.py            # W6 Agent/Task/Crew 最小骨架
+│   ├── crew_review_rework.py       # W6 评审 + 返工回路
+│   ├── crew_agent_tooluse.py       # W6 多智能体混编工具与记忆
+│   ├── langgraph_customer_service.py   # W5 客服工作流主脚本（意图路由 + 工具 + HITL + 兜底）
+│   ├── langgraph_intent_routing.py # W5 意图识别 → 条件路由骨架
+│   ├── langgraph_min_graph.py      # W5 官方最小图跑通
+│   ├── min_agent.py / tools.py / memory.py   # W3 ReAct 骨架、工具注册表、记忆
+│   ├── mcp_*_server.py / mcp_db_tool.py / mcp_client.py  # W4 MCP 服务与桥接
+│   └── chat_with_llm.py            # LLM 调用层（chat_completion / chat_json，含重试与兜底）
+├── tests/                          # W8 pytest 单元测试（conftest 把 src/ 加进 sys.path；72 例）
+│   ├── conftest.py                 # 路径注入 + 共享夹具 core_docs / core_index
+│   ├── test_tools.py               # 计算器求值 / 非法表达式拦截 / 注册表 schema
+│   ├── test_token_cost.py          # token 粗估与费用折算
+│   ├── test_memory.py              # 短期窗口 / 长期事实召回与落盘
+│   ├── test_min_agent.py           # ReAct 输出解析
+│   ├── test_rag_retriever.py       # 分节切块 / 建库 / 问答兜底 / 重试退避 / 增量入库
+│   ├── test_observability.py       # Span·Trace / 成本计量 / 指标 / JSON 日志 / 环形缓冲
+│   └── test_agent_api.py           # REST 接口 / 鉴权 / 校验 / 500 兜底 / 日志脱敏
+├── docker/
+│   ├── Dockerfile                  # W7 部署镜像（构建上下文是仓库根目录）
+│   └── docker-compose.yml          # W7 一键启动骨架（相对路径相对 docker/ 解析）
+├── .dockerignore                   # 留在仓库根目录：构建上下文根的忽略清单
 ├── scripts/
 │   └── make_pdf_corpus.py          # Markdown 语料 → 真实中文 PDF（chromium 无头打印）
 ├── notes/                          # 每日学习笔记
 ├── blog/                           # 阶段复盘博客草稿
 ├── docs/                           # MCP 调用链路存档、RAG 模块地图、PDF 语料源（corpus/*.md）
-└── data/                           # 知识库语料（knowledge/*.md、生成物 *.pdf 不入库）与本地 SQLite 示例库（不入库）
+├── data/                           # 知识库语料（knowledge/*.md、生成物 *.pdf 不入库）与本地 SQLite 示例库（不入库）
+└── requirements.txt / README.md
 ```
 
 ## W5 客服工作流状态流程图
@@ -124,31 +141,36 @@ data/knowledge/after-sales-handbook.pdf  （生成物，.gitignore 排除）
 ## 运行方式
 
 ```bash
-# 安装依赖
+# 安装依赖（pytest 也在此清单里）
 python -m pip install -r requirements.txt
 
+# 单元测试（离线，72 例；conftest 自动把 src/ 加进 sys.path）
+python -m pytest tests -q
+
 # W5 客服工作流离线自测（分类 / 闲聊 LLM 注入假实现，不发起真实 HTTP）
-python langgraph_customer_service.py
+python src/langgraph_customer_service.py
 
 # W6 三条 RAG 入口（均为离线自测，最后一条另起对照打印）
-python rag_retriever.py
-python langgraph_rag_service.py
-python graphrag_min_demo.py --compare
+python src/rag_retriever.py
+python src/langgraph_rag_service.py
+python src/graphrag_min_demo.py --compare
 
 # W7 可观测 + FastAPI 最小接口（均为离线自测：假 LLM / 假工具 / 离线哈希向量，不读密钥、不发真实 HTTP）
-python observability.py
-python agent_api.py
+python src/observability.py
+python src/agent_api.py
 
-# 起真实服务（需 .env 的 DASHSCOPE_API_KEY；默认只监听 127.0.0.1:8000，API_ACCESS_KEY 非空才开鉴权）
-python agent_api.py --serve
+# 起真实服务（需仓库根目录 .env 的 DASHSCOPE_API_KEY；默认只监听 127.0.0.1:8000，API_ACCESS_KEY 非空才开鉴权）
+python src/agent_api.py --serve
 
 # 重建 PDF 语料（需要 chromium；产物被 .gitignore 排除）
 python scripts/make_pdf_corpus.py
 
-# 容器（本机需先装 Docker；截至 2026-12-20 尚未实际构建运行）
-docker compose up --build
+# 容器（本机需先装 Docker；在仓库根目录执行；截至 2026-12-21 尚未实际构建运行）
+docker compose -f docker/docker-compose.yml up --build
 ```
 
+- 入口都在 `src/`：直接 `python src/xxx.py` 即可（脚本目录 `src/` 自动进 `sys.path`，兄弟模块顶层导入生效）；换别的方式启动（如 `uvicorn agent_api:app`）需自行把 `src/` 加进 `PYTHONPATH` 或 `--app-dir src`。
+- 路径锚点：`.env`、`data/` 都在仓库根目录；`src/` 里的模块用 `Path(__file__).resolve().parent.parent` 定位根目录。
 - 默认真实路径：分类 / 闲聊走 `chat_with_llm`，工具分派走 `tools.execute_tool`；需在 `.env` 配置 `DASHSCOPE_API_KEY`。
 - 自测时通过 `ServiceDeps` 注入假分类器 / 假闲聊 / 假执行器，便于离线断言各分支与兜底。
 - RAG 侧 `resolve_embedder('auto')` 有密钥走 DashScope，无密钥降级离线哈希向量（256 维）；`import` 阶段不读 `.env`。
@@ -202,6 +224,19 @@ docker compose up --build
 - [ ] 录一段 Demo 视频/GIF —— 未做。
 - 结论：W7 检查点 0/3，**W7 顺延**，不判定达成；欠账清单见 `notes/2026-12-20_observability-and-deploy.md` 第 6 节。
 
+## W8 进度（2026-12-21 起）
+
+计划原文（12/21–01/01）主题：项目收尾 + GitHub 发布 + 简历冲刺。周一：整理目录结构 `src/` `tests/` `docs/` `docker/`；补单元测试。
+
+- 12/21（周一）：
+  - **目录迁移**：根目录 26 个 `.py` 用 `git mv` 迁入 `src/`（保留文件历史）；6 处 `Path(__file__)` 路径锚点改为上一级（`.env`、`data/knowledge`、`data/orders.db` 仍在仓库根目录）。模块之间仍是扁平顶层绝对导入，未改造成包。
+  - **docker/**：`Dockerfile`、`docker-compose.yml` 迁入 `docker/`；`.dockerignore` 留在仓库根目录（构建上下文是根目录）。compose 的 `build.context: ..`、`dockerfile: docker/Dockerfile`、`env_file: ../.env`、healthcheck `python src/agent_api.py --healthcheck`；去掉原来的 `API_ACCESS_KEY: ${API_ACCESS_KEY:-}` 插值——迁到 `docker/` 后 compose 插值读的是 `docker/.env`（不存在），会把 `env_file` 传进去的值覆盖成空串，现改由 `env_file` 原样传入（不设或留空即不鉴权）。
+  - **docs/**：原样保留（已有 MCP 调用链存档、`rag-module.md`、PDF 语料源 `corpus/`）。
+  - **单元测试**：新增 `tests/`（`conftest.py` + 7 个测试文件，72 个 pytest 用例）：tools 10、token_cost 6、memory 7、min_agent 6、rag_retriever 20、observability 10、agent_api 13。`requirements.txt` 追加 `pytest>=8`。
+  - **验证**：迁移后 19 个脚本自测 + `graphrag_min_demo.py --compare` 全部 exit 0（块数基线仍为 core 16 / 全库 33 块）；`python -m pytest tests -q` → 72 passed（约 3s）；7 个测试文件单独各跑一遍也全部通过（13 / 7 / 6 / 10 / 20 / 6 / 10）。
+  - **未验证**：仍无 Docker 引擎，`docker compose -f docker/docker-compose.yml up --build` 未实际执行，新路径只过 YAML / Dockerfile 关键行静态检查。
+  - 写单测时发现的两处 W1 遗留口径（今日未改逻辑，只在测试与笔记里固定现状）：`token_cost.estimate_tokens` 里 `other` 用 `findall` 匹配次数扣减，英文被多算一遍（`hello world` 返回 7 而非常识的 3）；`memory.ShortTermMemory.to_messages` 截断后只丢一条开头 assistant，若窗口内连续多条 assistant 仍会以 assistant 开头（正常成对写入不会触发）。
+
 ## 已知边界与遗留
 
 - **PDF 语料依赖 chromium**：PDF 是生成物、不入库，重建要本机有 `chromium` / `chrome`；换机器或字体不同，文本层可能带康熙部首（载入侧已做归一化兜底）。
@@ -215,3 +250,4 @@ docker compose up --build
 - **可观测是进程内自研轻量实现，不是 OpenTelemetry**：不跨进程传播 trace 上下文、日志不落盘轮转；多实例部署需接 OTel / 日志采集器。`agent_api` 的 token 与费用是 `token_cost.estimate_tokens` 本地粗估（Span 标 `estimated=True`），不是官方 usage / 账单。
 - **`docker compose up` 未验证**：`Dockerfile`、`docker-compose.yml`、`.dockerignore` 只做过 YAML 与结构静态自检；两环境均无 Docker 引擎，Windows 上装 Docker Desktop 属系统级安装未擅自执行。`.env` 被 `.dockerignore` 排除，运行时由 compose `env_file` 注入。
 - **`agent_api` 真实路径未端到端验证**：离线自测全部注入假实现；云主机无密钥，Windows 有密钥但仓库停旧提交且未装 fastapi。非流式，无前端页面，无 A2A（均为 W7 顺延项）。
+- **目录迁移后的启动方式**：入口都在 `src/`，用 `python src/xxx.py` 或 `python src/agent_api.py --serve`；`tests/` 依赖 `tests/conftest.py` 把 `src/` 插入 `sys.path`，在别处用 `-m` 启动需自行设置 `PYTHONPATH=src`。`uvicorn agent_api:app` 这类写法需加 `--app-dir src`（容器入口已改为 `CMD python src/agent_api.py --serve`）。
