@@ -1,0 +1,65 @@
+name: reorg-src-layout
+on:
+  push:
+    paths:
+      - .github/workflows/reorg-src-layout.yml
+permissions:
+  contents: write
+jobs:
+  move:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Move root py files into src and patch path anchors
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git rm -q -r --ignore-unmatch .github/actions-probe.txt .github/workflows/actions-probe.yml
+          if [ -f agent_api.py ]; then
+            mkdir -p src
+            for f in *.py; do git mv "$f" "src/$f"; done
+            python3 - <<'PY'
+          from pathlib import Path
+
+          NL = chr(10)
+          DQ = chr(34)
+          ENV_OLD = 'ENV_FILE_PATH = Path(__file__).resolve().parent / ' + DQ + '.env' + DQ
+          edits = [
+              ('src/chat_with_llm.py', ENV_OLD,
+               '# 第 8 周迁入 src/：仓库根目录在上一级，.env 放在仓库根目录' + NL
+               + 'ENV_FILE_PATH = Path(__file__).resolve().parent.parent / ' + DQ + '.env' + DQ),
+              ('src/Dyqwen.py', ENV_OLD,
+               '# 第 8 周迁入 src/：.env 在仓库根目录（上一级）' + NL
+               + 'ENV_FILE_PATH = Path(__file__).resolve().parent.parent / ' + DQ + '.env' + DQ),
+              ('src/weather_assistant.py', ENV_OLD,
+               '# 第 8 周迁入 src/：.env 在仓库根目录（上一级）' + NL
+               + 'ENV_FILE_PATH = Path(__file__).resolve().parent.parent / ' + DQ + '.env' + DQ),
+              ('src/mcp_knowledge_server.py', 'BASE_DIR = Path(__file__).resolve().parent' + NL,
+               '# 第 8 周迁入 src/：仓库根目录在上一级（data/knowledge 在根目录）' + NL
+               + 'BASE_DIR = Path(__file__).resolve().parent.parent' + NL),
+              ('src/mcp_order_server.py', 'BASE_DIR = Path(__file__).resolve().parent' + NL,
+               '# 第 8 周迁入 src/：仓库根目录在上一级（data/orders.db 在根目录）' + NL
+               + 'BASE_DIR = Path(__file__).resolve().parent.parent' + NL),
+              ('src/rag_retriever.py', 'ROOT = Path(__file__).resolve().parent' + NL,
+               '# 第 8 周迁入 src/：仓库根目录在上一级（data/ 在根目录）' + NL
+               + 'ROOT = Path(__file__).resolve().parent.parent' + NL),
+          ]
+          for path, old, new in edits:
+              p = Path(path)
+              s = p.read_text(encoding='utf-8')
+              assert s.count(old) == 1, (path, s.count(old))
+              p.write_text(s.replace(old, new), encoding='utf-8')
+              print('patched', path)
+          PY
+          else
+            echo 'agent_api.py 已不在根目录，迁移已做过，跳过'
+          fi
+          git add -A
+          if git diff --cached --quiet; then
+            echo 'nothing to commit'
+          else
+            git commit -q -m 'W8周一(12/21): 服务端迁移 — 26 个 .py 迁入 src/ 并改 6 处 __file__ 路径锚点（Actions 执行 git mv，保留重命名历史）'
+            git push
+          fi
