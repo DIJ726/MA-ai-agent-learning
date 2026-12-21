@@ -11,3 +11,5 @@ fastapi>=0.115
 uvicorn>=0.30
 # PDF 解析（第 6 周：知识库 PDF 语料；缺失时 load_knowledge_base 会跳过 PDF）
 pypdf>=5
+# 测试（第 8 周：单元测试；python -m pytest tests -q）
+pytest>=8

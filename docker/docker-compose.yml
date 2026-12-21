@@ -1,0 +1,30 @@
+# 第 7 周（2026-12-20）一键启动骨架：docker compose up --build
+# 第 8 周（2026-12-21）迁入 docker/：在仓库根目录执行 docker compose -f docker/docker-compose.yml up --build
+#   相对路径（.. 与 ../.env）相对本文件所在目录 docker/ 解析；构建上下文 .. 即仓库根目录
+# 说明（如实）：本机 Windows 与云主机都没有 Docker 引擎，此文件只做过 YAML 语法自检，
+# 尚未实际 docker build / docker compose up 跑通；首次运行需要本机先装 Docker Desktop。
+# .env 放在仓库根目录（../.env，至少含 DASHSCOPE_API_KEY；API_ACCESS_KEY 可选，不设或留空则不鉴权）。
+# API_ACCESS_KEY 由 env_file 原样传进容器，不在这里用 ${...} 插值：compose 插值读的是本文件所在目录的 .env，
+# 迁到 docker/ 后读不到仓库根目录的 .env，会把变量覆盖成空串。
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: ma-ai-agent-learning-api:local
+    container_name: ma-ai-agent-api
+    ports:
+      - '8000:8000'
+    env_file:
+      - ../.env
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - src/agent_api.py
+        - --healthcheck
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
