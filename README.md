@@ -1,6 +1,14 @@
 # MA-ai-agent-learning
 
+中文 | [English](README_EN.md)
+
+## 项目简介
+
 八周 AI Agent 自学项目的练习与产物仓库：从 LLM 调用、ReAct 骨架、工具与记忆，到 MCP 自定义服务、LangGraph 工作流编排，再到多智能体协作与 RAG 知识库检索，按周推进并以离线自测验证。
+
+- 26 个 Python 模块（`src/`）+ 72 个 pytest 单元测试（`tests/`），另有可观测、FastAPI 最小接口与 Docker 部署骨架。
+- 所有自测都能离线运行：不配密钥也能断言意图路由、工具调用、检索、兜底与异常分支（真实 LLM 路径通过 `.env` 的 `DASHSCOPE_API_KEY` 开启）。
+- 按 `notes/` 每日笔记与 `blog/` 阶段复盘逐周沉淀，过程与取舍都留在仓库里。
 
 > 密钥只从本地 `.env` 读取，不写入代码、笔记或提交记录；`.env` 已被 `.gitignore` 排除，不入库。
 
@@ -56,8 +64,81 @@
 ├── blog/                           # 阶段复盘博客草稿
 ├── docs/                           # MCP 调用链路存档、RAG 模块地图、PDF 语料源（corpus/*.md）
 ├── data/                           # 知识库语料（knowledge/*.md、生成物 *.pdf 不入库）与本地 SQLite 示例库（不入库）
-└── requirements.txt / README.md
+└── requirements.txt / README.md / README_EN.md
 ```
+
+## 系统架构图
+
+仓库按「接入层 → 编排层 → 能力层 → 基础设施层」四层组织；各层都是可独立运行、离线可测的模块，`agent_api.py` 是目前唯一面向外部的入口。
+
+```mermaid
+flowchart TB
+    subgraph ACCESS[接入层]
+        API[agent_api.py · FastAPI REST /health /chat /traces /metrics · X-API-Key 鉴权 · 统一异常兜底]
+        CLI[命令行入口 · python src/xxx.py 逐个脚本离线自测]
+    end
+    subgraph ORCH[编排层 · LangGraph StateGraph]
+        WF1[langgraph_customer_service.py · 意图路由 · 工具调用 · interrupt 人工确认]
+        WF2[langgraph_rag_service.py · 检索独立节点 · 阈值过滤 · 未命中不调 LLM]
+        WF3[langgraph_intent_routing.py · 条件路由骨架 · MemorySaver 多轮持久化]
+    end
+    subgraph CAP[能力层]
+        RAG[rag_retriever.py · 分节切块 · 向量化 · 召回 · 重排 · 增量入库]
+        GR[graphrag_min_demo.py · 规则建图 · 实体链接 · 2 跳扩展]
+        TOOLS[tools.py · min_agent.py · ReAct 骨架 · 工具注册表]
+        MEM[memory.py · 短期窗口 · 长期事实]
+        MCP[mcp_*_server.py · mcp_db_tool.py · mcp_client.py · 自定义 MCP 服务与客户端]
+        CREW[crew_* · 多智能体协作骨架]
+    end
+    subgraph INFRA[基础设施层]
+        LLM[chat_with_llm.py · chat_completion / chat_json · 重试与 JSON 兜底]
+        OBS[observability.py · Trace / Span · 结构化 JSON 日志 · 指标]
+        TC[token_cost.py · token 粗估与费用折算]
+        STORE[(JSON 向量索引 · SQLite 订单库 · data/knowledge 语料)]
+    end
+    API --> WF1
+    API --> WF2
+    CLI --> WF1
+    CLI --> WF2
+    CLI --> CREW
+    WF1 --> TOOLS
+    WF2 --> RAG
+    WF3 --> WF1
+    RAG --> GR
+    RAG --> STORE
+    RAG --> LLM
+    WF1 --> LLM
+    WF2 --> LLM
+    TOOLS --> LLM
+    TOOLS --> MEM
+    TOOLS --> MCP
+    MCP --> STORE
+    API -. span 与结构化日志 .-> OBS
+    OBS --> TC
+    tests[tests/ · pytest 72 例] -. 离线断言 .-> CAP
+```
+
+- 接入层：`agent_api.py` 把编排层暴露为 REST，每个请求生成独立 Trace 并写结构化 JSON 日志；测试与学习阶段直接跑 `src/` 下各脚本的离线自测。
+- 编排层：LangGraph `StateGraph` 负责状态、条件边与多轮持久化；W5 客服流含人工确认中断，W6 RAG 流把检索做成独立节点并带三层兜底。
+- 能力层：RAG 底座、GraphRAG 对照、工具与 ReAct 骨架、记忆、MCP 服务与多智能体骨架互不依赖，可单独替换。
+- 基础设施层：LLM 调用统一走 `chat_with_llm.py`（重试 + JSON 兜底）；可观测与 token 成本为进程内轻量自研实现。
+
+## 技术栈
+
+| 类别 | 选型（括号内为本机实测版本） | 用途 |
+|---|---|---|
+| 语言与运行时 | Python 3.12（3.12.11） | 标准库 `dataclasses` / `pathlib` / `sqlite3` / `asyncio` / `unicodedata` |
+| LLM 接入 | 阿里云百炼 DashScope（`qwen-plus`），`requests` + `httpx` | `chat_with_llm.py` 封装 `chat_completion` / `chat_json`，含重试与兜底；密钥只读 `.env` |
+| 工作流编排 | LangGraph 1.2（1.2.24）+ `MemorySaver` checkpointer | W5 客服工作流、W6 RAG 工作流、意图路由 |
+| MCP | 官方 Python SDK `mcp` 2.3.0 | stdio 自定义 Server / Client、资源与提示模板、SQLite 订单库桥接 |
+| Web 服务 | FastAPI 0.168.3 + uvicorn 0.55.0 + pydantic 2.14.4 | `agent_api.py` REST 接口、`X-API-Key` 鉴权、健康检查 |
+| RAG 检索 | 自研 `rag_retriever`（离线哈希向量 256 维 / DashScope embedding 可切换） | 分节切块、召回、重排、上下文拼接、JSON 索引持久化与增量入库，无外部向量库依赖 |
+| 文档解析 | pypdf 7.3.1 | 知识库 PDF 文本载入（PDF 为生成物，不入库） |
+| 测试 | pytest 9.2.0 | `tests/` 72 个离线用例，`conftest.py` 负责 `src/` 路径注入与共享夹具 |
+| 可观测 | 自研 `observability.py` | 调用链 Trace / Span、token 与费用粗估、JSON 日志、指标、环形缓冲 |
+| 部署 | Dockerfile + Docker Compose + `.dockerignore` | 容器入口 `python src/agent_api.py --serve`；**尚未实跑 compose** |
+
+依赖清单以 `requirements.txt` 为准；除 `requirements.txt` 外无额外依赖。
 
 ## W5 客服工作流状态流程图
 
@@ -138,7 +219,9 @@ data/knowledge/after-sales-handbook.pdf  （生成物，.gitignore 排除）
 - **踩到的坑**：Noto CJK 系列渲染中文时，文本层会把部分汉字写成「康熙部首」码位（支→`⽀`、手→`⼿`），关键词检索直接假阴性。两处修：生成侧字体优先 `AR PL UMing CN`（实测 1238 字符零部首残留），载入侧 `load_document` 的 PDF 分支再对 U+2E80–U+2FDF 做定向归一化兜底（外部 PDF 仍可能带部首）。不做整段 NFKC——那会顺带把全角标点改半角，切块断句规则跟着漂。
 - PDF 的文本层保留视觉换行，句子可能被行尾切断，属真实 PDF 共性，未做合并。
 
-## 运行方式
+## 快速开始
+
+准备：Python 3.11+（实测 3.12.11）；想跑真实 DashScope 路径时，在仓库根目录放 `.env` 写入 `DASHSCOPE_API_KEY=...`（不配也能跑全部离线自测）。
 
 ```bash
 # 安装依赖（pytest 也在此清单里）
@@ -175,6 +258,71 @@ docker compose -f docker/docker-compose.yml up --build
 - 自测时通过 `ServiceDeps` 注入假分类器 / 假闲聊 / 假执行器，便于离线断言各分支与兜底。
 - RAG 侧 `resolve_embedder('auto')` 有密钥走 DashScope，无密钥降级离线哈希向量（256 维）；`import` 阶段不读 `.env`。
 - 自测固定用 `CORE_DOCS` 两份 md（16 块，2026-12-19 分节切块后）做基线，**不做目录扫描**：`data/knowledge/` 追加语料不应把已量化的断言掀翻。
+
+## Demo
+
+以下均为 2026-12-22 在仓库最终树上的真实输出摘录（离线路径，不依赖密钥）。
+
+> 注：耗时、trace_id 等随每次运行变化，以下为某次运行的原样摘录。
+
+**1. 单元测试**
+
+```text
+$ python -m pytest tests -q
+........................................................................ [100%]
+72 passed in 6.74s
+```
+
+**2. GraphRAG 与传统 RAG 对照（`--compare`）**
+
+```text
+$ python src/graphrag_min_demo.py --compare
+
+问题：无线鼠标 M2 的质保是多久
+  命中实体：无线鼠标 M2、鼠标类  候选 22
+  传统 RAG：0.360 after-sales-handbook.pdf#11 | 0.349 product-catalog.md#2 | 0.331 after-sales-handbook.pdf#8
+  图增强  ：0.545 product-catalog.md#2 | 0.359 product-catalog.md#7 | 0.259 after-sales-handbook.pdf#5
+     2 跳：全品类 -has_policy-> 7天质量问题换新
+     2 跳：全品类 -has_policy-> 15天质量问题换新
+```
+
+**3. RAG 底座自测（`rag_retriever.py` 节选）**
+
+```text
+[7] 空召回兜底：LLM 调用 0 次，回答「未检索到相关资料」
+[12] 增量入库：零变更 embed 0 次；改 1 篇只 embed 9 块；删 1 篇移除生效，均与全量重建一致
+[14] 重试退避：429/503 后第三次成功（等 0.5s、1.0s）；400 重试 0 次；429 连败 3 次用尽即抛；超时重试 1 次成功；检索失败降级不调 LLM
+
+=== RAG 自测通过：切分 + 建库 + 召回 + 重排 + 拼接 + 端到端问答 + 空召回兜底 + 增量入库 + 失败重试退避 ===
+```
+
+**4. RAG + LangGraph 融合服务自测（`langgraph_rag_service.py` 节选）**
+
+```text
+[7] 未命中兜底（LLM 调用 0 次）：知识库里没有检索到与这个问题相关的资料（候选 0 条，均低于相关度阈值）；可以说得具体些（比如型号），或转人工客服。
+[8] 检索异常兜底：知识库检索暂时不可用：RuntimeError: 向量库连接断开；请稍后重试，或转人工客服。
+
+=== RAG+LangGraph 融合自测通过：检索作为独立节点 + 阈值过滤 + 未命中/检索异常/生成异常兜底 + 订单分流 + 多轮持久化 ===
+```
+
+**5. FastAPI 接口：离线自测与真实起服务**
+
+```text
+$ python src/agent_api.py
+[7] GET /metrics：requests=7 errors=0 avg=10.11ms total=¥0.001864 qwen-plus 调用 7 次
+[10] 未捕获异常：500 internal_error + trace_id=tr_be73ffef6765；request.error 已写日志；errors→1
+[11] 日志脱敏：23 行 JSON 日志中不含用户原文、API Key、DASHSCOPE 字样
+```
+
+```text
+$ python src/agent_api.py --serve
+$ curl -s http://127.0.0.1:8000/health
+{"status":"ok","service":"rag-customer-service","traces_buffered":0}
+# 响应头带 x-trace-id，例如 tr_11993ca2cd8a
+```
+
+- 以上 `python src/agent_api.py` 的 11 组离线断言全部注入假 LLM / 假工具，不读密钥、不发真实 HTTP；`--serve` + `/health` 为 2026-12-22 云主机实测（HTTP 200，`--healthcheck` 退出码 0）。
+- **未包含**：Demo 录屏 / GIF（未录）、前端页面（未做）、`POST /chat` 的真实密钥端到端返回（2026-12-22 云主机实测 60 秒内未返回，原因未排查，见「已知边界与遗留」）。
 
 ## W5 检查点对照
 
@@ -236,6 +384,10 @@ docker compose -f docker/docker-compose.yml up --build
   - **验证**：迁移后 19 个脚本自测 + `graphrag_min_demo.py --compare` 全部 exit 0（块数基线仍为 core 16 / 全库 33 块）；`python -m pytest tests -q` → 72 passed（约 3s）；7 个测试文件单独各跑一遍也全部通过（13 / 7 / 6 / 10 / 20 / 6 / 10）。
   - **未验证**：仍无 Docker 引擎，`docker compose -f docker/docker-compose.yml up --build` 未实际执行，新路径只过 YAML / Dockerfile 关键行静态检查。
   - 写单测时发现的两处 W1 遗留口径（今日未改逻辑，只在测试与笔记里固定现状）：`token_cost.estimate_tokens` 里 `other` 用 `findall` 匹配次数扣减，英文被多算一遍（`hello world` 返回 7 而非常识的 3）；`memory.ShortTermMemory.to_messages` 截断后只丢一条开头 assistant，若窗口内连续多条 assistant 仍会以 assistant 开头（正常成对写入不会触发）。
+- 12/22（周二）：计划原文「写中英文 README：项目简介、架构图、技术栈、快速开始、Demo」。
+  - `README.md`（中文）补「项目简介」「系统架构图」（四层 Mermaid 架构图：接入层 → 编排层 → 能力层 → 基础设施层）、「技术栈」表、「快速开始」（原「运行方式」改名并补准备条件）、「Demo」（5 段真实输出摘录：pytest、GraphRAG 对照、RAG 底座、RAG+LangGraph、FastAPI 自测与 `/health`）；顶部加 中文 | English 切换。
+  - 新增 `README_EN.md`（英文）：Introduction / Architecture / Tech Stack / Quick Start / Demo / Repository Layout / Progress / Known Limitations，与中文版同源事实。
+  - 本日未改代码与测试；文档改动后复跑 `pytest tests -q` 与 19 个脚本自测确认仍全绿。详见 `notes/2026-12-22_bilingual-readme.md`。
 
 ## 已知边界与遗留
 
@@ -250,4 +402,5 @@ docker compose -f docker/docker-compose.yml up --build
 - **可观测是进程内自研轻量实现，不是 OpenTelemetry**：不跨进程传播 trace 上下文、日志不落盘轮转；多实例部署需接 OTel / 日志采集器。`agent_api` 的 token 与费用是 `token_cost.estimate_tokens` 本地粗估（Span 标 `estimated=True`），不是官方 usage / 账单。
 - **`docker compose up` 未验证**：`Dockerfile`、`docker-compose.yml`、`.dockerignore` 只做过 YAML 与结构静态自检；两环境均无 Docker 引擎，Windows 上装 Docker Desktop 属系统级安装未擅自执行。`.env` 被 `.dockerignore` 排除，运行时由 compose `env_file` 注入。
 - **`agent_api` 真实路径未端到端验证**：离线自测全部注入假实现；云主机无密钥，Windows 有密钥但仓库停旧提交且未装 fastapi。非流式，无前端页面，无 A2A（均为 W7 顺延项）。
+- **2026-12-22 云主机实测记录**：`python src/agent_api.py --serve` 启动正常，`GET /health` 返回 200 且带 `x-trace-id`；但 `POST /chat`（真实 `chat_with_llm` 路径，问「USB 扩展坞掉盘怎么办」）60 秒内未返回响应（客户端超时），原因未排查——云主机 `.env` 里的 `DASHSCOPE_API_KEY` 是否有效、出网是否可达均未验证。离线自测路径不受影响。
 - **目录迁移后的启动方式**：入口都在 `src/`，用 `python src/xxx.py` 或 `python src/agent_api.py --serve`；`tests/` 依赖 `tests/conftest.py` 把 `src/` 插入 `sys.path`，在别处用 `-m` 启动需自行设置 `PYTHONPATH=src`。`uvicorn agent_api:app` 这类写法需加 `--app-dir src`（容器入口已改为 `CMD python src/agent_api.py --serve`）。
