@@ -22,7 +22,7 @@
 | W5 | LangGraph 状态机工作流编排 | `langgraph_min_graph.py`、`langgraph_intent_routing.py`、`langgraph_customer_service.py` |
 | W6 | CrewAI 多智能体骨架、RAG 知识库检索、GraphRAG 对照、PDF 语料接入 | `crew_min_crew.py`、`crew_review_rework.py`、`crew_agent_tooluse.py`、`rag_retriever.py`、`langgraph_rag_service.py`、`graphrag_min_demo.py`、`scripts/make_pdf_corpus.py` |
 | W7（顺延） | 原文主题：A2A 协议 + 全栈工程化部署；实际只做了周日可观测 + 最小部署骨架 | `observability.py`、`agent_api.py`、`Dockerfile`、`docker-compose.yml`、`.dockerignore` |
-| W8（进行中） | 项目收尾：目录整理 `src/` `tests/` `docs/` `docker/`、单元测试、发布准备 | `tests/`（pytest 72 例）、`src/`、`docker/` |
+| W8（进行中） | 项目收尾：目录整理 `src/` `tests/` `docs/` `docker/`、单元测试、发布准备 | `tests/`（pytest 72 例）、`src/`、`docker/`、`README.md`、`README_EN.md`、`LICENSE` |
 
 注：2026-12-21 起除 `scripts/` 外，全部 `.py` 已迁入 `src/`，表中文件名均位于 `src/`。
 
@@ -58,12 +58,14 @@
 │   ├── Dockerfile                  # W7 部署镜像（构建上下文是仓库根目录）
 │   └── docker-compose.yml          # W7 一键启动骨架（相对路径相对 docker/ 解析）
 ├── .dockerignore                   # 留在仓库根目录：构建上下文根的忽略清单
+├── .gitignore                      # 不入库清单：.env / 缓存 / 虚拟环境 / 本地生成物
 ├── scripts/
 │   └── make_pdf_corpus.py          # Markdown 语料 → 真实中文 PDF（chromium 无头打印）
 ├── notes/                          # 每日学习笔记
 ├── blog/                           # 阶段复盘博客草稿
 ├── docs/                           # MCP 调用链路存档、RAG 模块地图、PDF 语料源（corpus/*.md）
 ├── data/                           # 知识库语料（knowledge/*.md、生成物 *.pdf 不入库）与本地 SQLite 示例库（不入库）
+├── LICENSE                         # MIT License
 └── requirements.txt / README.md / README_EN.md
 ```
 
@@ -388,6 +390,11 @@ $ curl -s http://127.0.0.1:8000/health
   - `README.md`（中文）补「项目简介」「系统架构图」（四层 Mermaid 架构图：接入层 → 编排层 → 能力层 → 基础设施层）、「技术栈」表、「快速开始」（原「运行方式」改名并补准备条件）、「Demo」（5 段真实输出摘录：pytest、GraphRAG 对照、RAG 底座、RAG+LangGraph、FastAPI 自测与 `/health`）；顶部加 中文 | English 切换。
   - 新增 `README_EN.md`（英文）：Introduction / Architecture / Tech Stack / Quick Start / Demo / Repository Layout / Progress / Known Limitations，与中文版同源事实。
   - 本日未改代码与测试；文档改动后复跑 `pytest tests -q` 与 19 个脚本自测确认仍全绿。详见 `notes/2026-12-22_bilingual-readme.md`。
+- 12/23（周三）：计划原文「加 MIT License、.gitignore、requirements、清理 commit」。
+  - **LICENSE**：新增 `LICENSE`（MIT License，`Copyright (c) 2026 DIJ726`）。署名暂用 GitHub 账号名，要改真实姓名只需改第一行。
+  - **`.gitignore` 补全**：原文件只忽略 `.env`、`.env.bak*`、`__pycache__/`、`*.pyc`、`data/*.db`、`data/knowledge/*.pdf`；现按「密钥 / Python 缓存与构建 / 编辑器 / 日志 / 本地生成物」分组，新增 `.env.*`、`*.py[cod]`、`*.egg-info/`、`.pytest_cache/`、`.venv/`、`venv/`、`build/`、`dist/`、`.vscode/`、`.idea/`、`.DS_Store`、`Thumbs.db`、`*.log`、`data/rag_index.json`。已核对：没有已跟踪文件被新规则误伤。
+  - **`requirements.txt` 核查**：对照 `src/` `tests/` `scripts/` 全部 import，原有 8 项已覆盖全部第三方依赖；补显式声明 `pydantic>=2`（`agent_api.py` 直接 `from pydantic import BaseModel`，此前靠 fastapi 带出），并给每行加实测版本注释。在全新 venv（只装本文件，Python 3.12.11）里验证：`pytest tests -q` → 72 passed，19 个脚本自测 + `graphrag_min_demo.py --compare` 全部 exit 0。
+  - **提交历史审计（「清理 commit」）**：全历史 100 个提交扫描——无真实密钥（只出现 `DASHSCOPE_API_KEY=...`、`sk-你的key` 之类占位）、`.env` 从未被跟踪、无二进制与大文件（最大 blob 53KB 源码）。噪音类提交两处：12/12 GraphRAG 试错链（`d8651d6` → `5d58539` → `cb8a80f` → `2c7f045`，其中两条只是给自测汇总行补一个 `+` 号）与 12/21 的 Actions 探针 / 临时迁移 workflow 提交（`c3be8e7`、`a7f33ae`、`8690279`、`3160346`；`.github/` 文件已删，不在当前树中）。**未改写历史**：改写须强制推送，云主机连接器只能追加提交、不能强推，且重写历史不可逆，需本人授权后在本地执行；这些提交只影响观感，不影响代码与克隆，决定保留原样。详见 `notes/2026-12-23_license-gitignore-requirements.md`。
 
 ## 已知边界与遗留
 
@@ -404,3 +411,8 @@ $ curl -s http://127.0.0.1:8000/health
 - **`agent_api` 真实路径未端到端验证**：离线自测全部注入假实现；云主机无密钥，Windows 有密钥但仓库停旧提交且未装 fastapi。非流式，无前端页面，无 A2A（均为 W7 顺延项）。
 - **2026-12-22 云主机实测记录**：`python src/agent_api.py --serve` 启动正常，`GET /health` 返回 200 且带 `x-trace-id`；但 `POST /chat`（真实 `chat_with_llm` 路径，问「USB 扩展坞掉盘怎么办」）60 秒内未返回响应（客户端超时），原因未排查——云主机 `.env` 里的 `DASHSCOPE_API_KEY` 是否有效、出网是否可达均未验证。离线自测路径不受影响。
 - **目录迁移后的启动方式**：入口都在 `src/`，用 `python src/xxx.py` 或 `python src/agent_api.py --serve`；`tests/` 依赖 `tests/conftest.py` 把 `src/` 插入 `sys.path`，在别处用 `-m` 启动需自行设置 `PYTHONPATH=src`。`uvicorn agent_api:app` 这类写法需加 `--app-dir src`（容器入口已改为 `CMD python src/agent_api.py --serve`）。
+- **License 署名与历史**：`LICENSE` 的版权人写的是 GitHub 账号名 `DIJ726`（未使用真实姓名，改真实姓名只需改第一行）；提交历史里的试错 / 临时 workflow 提交未改写，仓库保留 100 个原始提交。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE)（© 2026 DIJ726）。
