@@ -411,7 +411,7 @@ $ curl -s http://127.0.0.1:8000/health
 - **`agent_api` 真实路径未端到端验证**：离线自测全部注入假实现；云主机无密钥，Windows 有密钥但仓库停旧提交且未装 fastapi。非流式，无前端页面，无 A2A（均为 W7 顺延项）。
 - **2026-12-22 云主机实测记录**：`python src/agent_api.py --serve` 启动正常，`GET /health` 返回 200 且带 `x-trace-id`；但 `POST /chat`（真实 `chat_with_llm` 路径，问「USB 扩展坞掉盘怎么办」）60 秒内未返回响应（客户端超时），原因未排查——云主机 `.env` 里的 `DASHSCOPE_API_KEY` 是否有效、出网是否可达均未验证。离线自测路径不受影响。
 - **目录迁移后的启动方式**：入口都在 `src/`，用 `python src/xxx.py` 或 `python src/agent_api.py --serve`；`tests/` 依赖 `tests/conftest.py` 把 `src/` 插入 `sys.path`，在别处用 `-m` 启动需自行设置 `PYTHONPATH=src`。`uvicorn agent_api:app` 这类写法需加 `--app-dir src`（容器入口已改为 `CMD python src/agent_api.py --serve`）。
-- **License 署名与历史**：`LICENSE` 的版权人写的是 GitHub 账号名 `DIJ726`（未使用真实姓名，改真实姓名只需改第一行）；提交历史里的试错 / 临时 workflow 提交未改写，仓库保留 100 个原始提交。
+- **License 署名与历史**：`LICENSE` 的版权人写的是 GitHub 账号名 `DIJ726`（未使用真实姓名，改真实姓名只需改第一行）；提交历史里的试错 / 临时 workflow 提交未改写，原有 100 个历史提交原样保留。
 
 ## 许可证
 
