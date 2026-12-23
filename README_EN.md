@@ -33,6 +33,7 @@ A practice-and-artifact repository for an eight-week self-study program on AI Ag
 ├── notes/                # daily study notes (2026-11-08 .. present)
 ├── blog/                 # stage retrospectives (drafts)
 ├── data/                 # knowledge corpus and local SQLite sample DB (generated/ignored files excluded)
+├── LICENSE               # MIT License
 ├── requirements.txt / README.md / README_EN.md
 ```
 
@@ -275,12 +276,13 @@ $ curl -s http://127.0.0.1:8000/health
 | W5 | LangGraph state-machine orchestration | `langgraph_min_graph.py`, `langgraph_intent_routing.py`, `langgraph_customer_service.py` |
 | W6 | Multi-agent skeleton, RAG pipeline, GraphRAG comparison, PDF corpus | `crew_*.py`, `rag_retriever.py`, `langgraph_rag_service.py`, `graphrag_min_demo.py`, `scripts/make_pdf_corpus.py` |
 | W7 (deferred) | Original theme: A2A protocol + full-stack deployment; only the Sunday observability + minimal deployment skeleton were delivered | `observability.py`, `agent_api.py`, `docker/Dockerfile`, `docker/docker-compose.yml`, `.dockerignore` |
-| W8 (in progress) | Wrap-up: `src/` `tests/` `docs/` `docker/` layout, unit tests, bilingual README, release prep | `tests/` (72 pytest cases), `src/`, `docker/`, `README.md`, `README_EN.md` |
+| W8 (in progress) | Wrap-up: `src/` `tests/` `docs/` `docker/` layout, unit tests, bilingual README, license, release prep | `tests/` (72 pytest cases), `src/`, `docker/`, `README.md`, `README_EN.md`, `LICENSE` |
 
 Notes:
 
 - W7 checkpoints: 0/3 met (two agents delegating via A2A: not done; FastAPI + frontend + `docker compose` one-click start: FastAPI offline tests pass and compose files exist, but there is no frontend and compose has never been executed; demo video/GIF: not done). W7 is deferred, not claimed as achieved. The full W7 backlog is listed in `notes/2026-12-20_observability-and-deploy.md` section 6.
-- Earlier notes are written in Chinese; see `notes/` for the day-by-day record (2026-11-08 .. 2026-12-22) and `blog/` for stage retrospectives.
+- Earlier notes are written in Chinese; see `notes/` for the day-by-day record (2026-11-08 .. 2026-12-23) and `blog/` for stage retrospectives.
+- 2026-12-23 (Wed): added the MIT `LICENSE`; expanded `.gitignore` (`.env.*`, caches, virtualenvs, editor files, logs, `data/rag_index.json`); `requirements.txt` now declares `pydantic>=2` explicitly, carries the measured versions as comments and was verified in a fresh venv (72 passed, 19 scripts exit 0); commit history audited for secrets / large files / noise commits (no real key was ever committed; history was not rewritten — see `notes/2026-12-23_license-gitignore-requirements.md`, written in Chinese).
 
 ## Known limitations
 
@@ -292,3 +294,7 @@ Notes:
 - **RAG technical debt**: no MMR de-duplication (#4), weak entity disambiguation for model numbers (#6), narrow score-threshold margin with GraphRAG weights not re-tuned for the new chunks (#8). See section 8 of `docs/rag-module.md`.
 - **Product recommendations and order creation are placeholders**: recommendations come from a local static catalog; `create_order` is a local stub with no inventory, payment or order system behind it.
 - **Launch after the directory migration**: entry points are under `src/` (`python src/xxx.py` or `python src/agent_api.py --serve`); `tests/` relies on `tests/conftest.py` to put `src/` on `sys.path`. Tool exceptions only produce fallback text — no automatic retry or human-handoff queue yet.
+
+## License
+
+Licensed under the [MIT License](LICENSE) (© 2026 DIJ726). The copyright holder line uses the GitHub account name; change the first line of `LICENSE` if a legal name is preferred.
