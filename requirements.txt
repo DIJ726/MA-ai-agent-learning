@@ -1,15 +1,25 @@
 # 运行本项目所需第三方依赖（标准库不在此列）
 # 安装：python -m pip install -r requirements.txt
-requests>=2.31
-httpx>=0.27
+# 实测环境：Python 3.12.11（2026-12-23 在全新 venv 里按本文件安装后，pytest 72 例与 19 个脚本自测全部通过）
+# 版本约束为下限；行尾注释为开发机实测版本，仅作参考
+
+# HTTP 客户端
+requests>=2.31            # 2.34.2：chat_with_llm / Dyqwen 调 DashScope（含流式 chat_stream）
+httpx>=0.27               # 0.29.0：weather_assistant 异步并发请求
+
 # MCP Python SDK（第 4 周：自定义 MCP Server / Client）
-mcp>=2.3.0
+mcp>=2.3.0                # 2.3.0
+
 # LangGraph（第 5 周：状态机工作流编排）
-langgraph>=1.2
+langgraph>=1.2            # 1.2.24（会带出 langchain-core）
+
 # FastAPI + ASGI（第 7 周：Agent 封装 REST API + 容器入口）
-fastapi>=0.115
-uvicorn>=0.30
+fastapi>=0.115            # 0.168.3
+uvicorn>=0.30             # 0.55.0
+pydantic>=2               # 2.14.4：agent_api.py 直接 import（BaseModel）；fastapi 也会带出，这里显式声明
+
 # PDF 解析（第 6 周：知识库 PDF 语料；缺失时 load_knowledge_base 会跳过 PDF）
-pypdf>=5
+pypdf>=5                  # 7.3.1
+
 # 测试（第 8 周：单元测试；python -m pytest tests -q）
-pytest>=8
+pytest>=8                 # 9.2.0
