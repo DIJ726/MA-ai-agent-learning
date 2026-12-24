@@ -22,7 +22,7 @@
 | W5 | LangGraph 状态机工作流编排 | `langgraph_min_graph.py`、`langgraph_intent_routing.py`、`langgraph_customer_service.py` |
 | W6 | CrewAI 多智能体骨架、RAG 知识库检索、GraphRAG 对照、PDF 语料接入 | `crew_min_crew.py`、`crew_review_rework.py`、`crew_agent_tooluse.py`、`rag_retriever.py`、`langgraph_rag_service.py`、`graphrag_min_demo.py`、`scripts/make_pdf_corpus.py` |
 | W7（顺延） | 原文主题：A2A 协议 + 全栈工程化部署；实际只做了周日可观测 + 最小部署骨架 | `observability.py`、`agent_api.py`、`Dockerfile`、`docker-compose.yml`、`.dockerignore` |
-| W8（进行中） | 项目收尾：目录整理 `src/` `tests/` `docs/` `docker/`、单元测试、发布准备 | `tests/`（pytest 72 例）、`src/`、`docker/`、`README.md`、`README_EN.md`、`LICENSE` |
+| W8（进行中） | 项目收尾：目录整理 `src/` `tests/` `docs/` `docker/`、单元测试、发布准备 | `tests/`（pytest 72 例）、`src/`、`docker/`、`README.md`、`README_EN.md`、`LICENSE`、`blog/`（第 4 篇草稿） |
 
 注：2026-12-21 起除 `scripts/` 外，全部 `.py` 已迁入 `src/`，表中文件名均位于 `src/`。
 
@@ -326,6 +326,18 @@ $ curl -s http://127.0.0.1:8000/health
 - 以上 `python src/agent_api.py` 的 11 组离线断言全部注入假 LLM / 假工具，不读密钥、不发真实 HTTP；`--serve` + `/health` 为 2026-12-22 云主机实测（HTTP 200，`--healthcheck` 退出码 0）。
 - **未包含**：Demo 录屏 / GIF（未录）、前端页面（未做）、`POST /chat` 的真实密钥端到端返回（2026-12-22 云主机实测 60 秒内未返回，原因未排查，见「已知边界与遗留」）。
 
+## 技术博客（草稿，尚未发布到平台）
+
+| # | 草稿 | 主题 | 对应周 |
+|---|---|---|---|
+| 1 | [我用 Cursor 搭第一个调大模型的脚本](blog/2026-11-15_first-llm-script.md) | LLM 最小调用、重试 / 超时 / JSON 降级 | 第 2 周 |
+| 2 | [给 Agent 接上数据库：MCP 实战](blog/2026-11-29_mcp-agent-database.md) | SQLite 订单库包成 MCP Server 并接进 ReAct Agent | 第 4 周 |
+| 3 | [从 0 搭一个带知识库的客服 Agent](blog/2026-12-13_rag-customer-service-agent.md) | RAG 切块 / 召回 / 重排、LangGraph 检索节点、GraphRAG 对照 | 第 6 周（计划口径第 2 篇发布稿） |
+| 4 | [用 Cursor 从零开发多智能体销售系统](blog/2026-12-24_cursor-multi-agent-sales-system.md) | 多智能体销售场景映射：LangGraph 客服 + CrewAI 风格三件套 + RAG + Cursor 三模式提示词 | 第 8 周（计划口径第 3 篇发布稿） |
+
+- 4 篇都是仓库内的草稿，**均未发布到掘金 / 知乎等平台**（发布需本人账号操作）。
+- 第 4 篇标题沿用计划原文；文中开头与第十节如实交代：本机未安装 Cursor（Cursor 部分是操作路线与提示词，不是实操录屏 / 截图），仓库里没有 CRM 式销售系统成品，销售场景是已有通用组件的映射设计。
+
 ## W5 检查点对照
 
 - [x] `langgraph_customer_service.py`：含意图路由 + 工具调用 + 人工确认的客服工作流跑通（离线 13 例断言通过）。
@@ -395,6 +407,17 @@ $ curl -s http://127.0.0.1:8000/health
   - **`.gitignore` 补全**：原文件只忽略 `.env`、`.env.bak*`、`__pycache__/`、`*.pyc`、`data/*.db`、`data/knowledge/*.pdf`；现按「密钥 / Python 缓存与构建 / 编辑器 / 日志 / 本地生成物」分组，新增 `.env.*`、`*.py[cod]`、`*.egg-info/`、`.pytest_cache/`、`.venv/`、`venv/`、`build/`、`dist/`、`.vscode/`、`.idea/`、`.DS_Store`、`Thumbs.db`、`*.log`、`data/rag_index.json`。已核对：没有已跟踪文件被新规则误伤。
   - **`requirements.txt` 核查**：对照 `src/` `tests/` `scripts/` 全部 import，原有 8 项已覆盖全部第三方依赖；补显式声明 `pydantic>=2`（`agent_api.py` 直接 `from pydantic import BaseModel`，此前靠 fastapi 带出），并给每行加实测版本注释。在全新 venv（只装本文件，Python 3.12.11）里验证：`pytest tests -q` → 72 passed，19 个脚本自测 + `graphrag_min_demo.py --compare` 全部 exit 0。
   - **提交历史审计（「清理 commit」）**：全历史 100 个提交扫描——无真实密钥（只出现 `DASHSCOPE_API_KEY=...`、`sk-你的key` 之类占位）、`.env` 从未被跟踪、无二进制与大文件（最大 blob 53KB 源码）。噪音类提交两处：12/12 GraphRAG 试错链（`d8651d6` → `5d58539` → `cb8a80f` → `2c7f045`，其中两条只是给自测汇总行补一个 `+` 号）与 12/21 的 Actions 探针 / 临时迁移 workflow 提交（`c3be8e7`、`a7f33ae`、`8690279`、`3160346`；`.github/` 文件已删，不在当前树中）。**未改写历史**：改写须强制推送，云主机连接器只能追加提交、不能强推，且重写历史不可逆，需本人授权后在本地执行；这些提交只影响观感，不影响代码与克隆，决定保留原样。详见 `notes/2026-12-23_license-gitignore-requirements.md`。
+- 12/24（周四）：计划原文「写第三篇博客《用 Cursor 从零开发多智能体销售系统》」。
+  - 新增 `blog/2026-12-24_cursor-multi-agent-sales-system.md`（第 8 周产物；计划口径第 3 篇发布稿，仓库内第 4 篇草稿）。素材全部取自本仓库第 3–6 周真实代码与离线自测输出：LLM 调用层、工具注册表 / ReAct、MCP 订单库、LangGraph 客服工作流（HITL + 兜底）、多智能体三件套（`crew_min_crew` / `crew_review_rework` / `crew_agent_tooluse`）、RAG 与 GraphRAG 对照；Cursor 部分按官方三模式（Chat / Composer / Agent）写操作路线与提示词模板。
+  - **如实声明（写在文中开头与第十节）**：本机未安装 Cursor（`notes/2026-11-09` 有记录），文中没有 Cursor 实操截图 / 录屏；仓库里没有 CRM 式「销售系统」成品，销售角色是已有通用组件的映射设计，多智能体三件套的示例角色是「研究员 → 撰稿人 → 评审」；官方 `crewai` 未用、A2A 委派未做、真实 LLM 端到端未持续验证。
+  - README 新增「技术博客（草稿，尚未发布到平台）」小节，4 篇草稿相对链接全部挂上；4 篇均未发布到平台。
+  - 本日未改代码与测试；复跑 `pytest tests -q` → 72 passed，18 个离线自测脚本 + `graphrag_min_demo.py --compare` 全部 exit 0。详见 `notes/2026-12-24_cursor-blog.md`。
+
+## W8 检查点对照（截至 2026-12-24，周日 12/27 最终核对）
+
+- [~] GitHub 项目 Public 发布，README/Demo/架构图/License 齐全 —— README（中英）、Mermaid 架构图、Demo 段（真实输出摘录，**无录屏 / GIF**）、MIT License 已齐；仓库匿名 API 显示当前已是 public（按计划周日 12/27 再确认）。
+- [~] 3 篇技术博客链接挂进 README —— 4 篇草稿（含计划口径 3 篇发布稿）相对链接已挂进 README；**均未发布到平台**（需本人账号）。
+- [ ] 简历完成，每条招聘要求都有对应证明 —— 未做（周五 12/25 待办）。
 
 ## 已知边界与遗留
 
