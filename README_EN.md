@@ -266,6 +266,19 @@ $ curl -s http://127.0.0.1:8000/health
 - The 11 offline assertions in `python src/agent_api.py` inject fake LLM / fake tools only: no key is read and no real HTTP is sent. `--serve` + `/health` was measured on the cloud host on 2026-12-22 (HTTP 200, `--healthcheck` exit code 0).
 - **Not included**: demo recording / GIF (not recorded), frontend page (not built), and an end-to-end `POST /chat` response on the real-key path (on the cloud host 2026-12-22 it did not return within 60 seconds; cause not investigated — see Known limitations).
 
+## Technical blog (drafts, not yet published)
+
+All four drafts are written in Chinese and live under `blog/`; none has been published to any platform yet.
+
+| # | Draft | Topic | Week |
+|---|---|---|---|
+| 1 | [我用 Cursor 搭第一个调大模型的脚本](blog/2026-11-15_first-llm-script.md) | Minimal LLM call, retry / timeout / JSON fallback | W2 |
+| 2 | [给 Agent 接上数据库：MCP 实战](blog/2026-11-29_mcp-agent-database.md) | Wrapping the SQLite order DB as an MCP server and wiring it into a ReAct agent | W4 |
+| 3 | [从 0 搭一个带知识库的客服 Agent](blog/2026-12-13_rag-customer-service-agent.md) | RAG chunking / recall / rerank, retrieval as a LangGraph node, GraphRAG comparison | W6 (2nd planned publishable post) |
+| 4 | [用 Cursor 从零开发多智能体销售系统](blog/2026-12-24_cursor-multi-agent-sales-system.md) | Mapping the generic components to a multi-agent sales scenario: LangGraph service flow + CrewAI-style trio + RAG + Cursor-mode prompt templates | W8 (3rd planned publishable post) |
+
+Post 4 keeps the plan's original title. Its intro and section 10 state plainly that Cursor is not installed on the machine (the Cursor part is a workflow and prompt templates, not screenshots or a recording), that the repository contains no CRM-style sales product, and that the sales roles are a mapping of existing generic components (the trio's sample roles are "researcher → writer → reviewer").
+
 ## Progress
 
 | Week | Theme | Main artifacts |
@@ -276,13 +289,14 @@ $ curl -s http://127.0.0.1:8000/health
 | W5 | LangGraph state-machine orchestration | `langgraph_min_graph.py`, `langgraph_intent_routing.py`, `langgraph_customer_service.py` |
 | W6 | Multi-agent skeleton, RAG pipeline, GraphRAG comparison, PDF corpus | `crew_*.py`, `rag_retriever.py`, `langgraph_rag_service.py`, `graphrag_min_demo.py`, `scripts/make_pdf_corpus.py` |
 | W7 (deferred) | Original theme: A2A protocol + full-stack deployment; only the Sunday observability + minimal deployment skeleton were delivered | `observability.py`, `agent_api.py`, `docker/Dockerfile`, `docker/docker-compose.yml`, `.dockerignore` |
-| W8 (in progress) | Wrap-up: `src/` `tests/` `docs/` `docker/` layout, unit tests, bilingual README, license, release prep | `tests/` (72 pytest cases), `src/`, `docker/`, `README.md`, `README_EN.md`, `LICENSE` |
+| W8 (in progress) | Wrap-up: `src/` `tests/` `docs/` `docker/` layout, unit tests, bilingual README, license, release prep | `tests/` (72 pytest cases), `src/`, `docker/`, `README.md`, `README_EN.md`, `LICENSE`, `blog/` (4th draft) |
 
 Notes:
 
 - W7 checkpoints: 0/3 met (two agents delegating via A2A: not done; FastAPI + frontend + `docker compose` one-click start: FastAPI offline tests pass and compose files exist, but there is no frontend and compose has never been executed; demo video/GIF: not done). W7 is deferred, not claimed as achieved. The full W7 backlog is listed in `notes/2026-12-20_observability-and-deploy.md` section 6.
-- Earlier notes are written in Chinese; see `notes/` for the day-by-day record (2026-11-08 .. 2026-12-23) and `blog/` for stage retrospectives.
+- Earlier notes are written in Chinese; see `notes/` for the day-by-day record (2026-11-08 .. 2026-12-24) and `blog/` for stage retrospectives.
 - 2026-12-23 (Wed): added the MIT `LICENSE`; expanded `.gitignore` (`.env.*`, caches, virtualenvs, editor files, logs, `data/rag_index.json`); `requirements.txt` now declares `pydantic>=2` explicitly, carries the measured versions as comments and was verified in a fresh venv (72 passed, 19 scripts exit 0); commit history audited for secrets / large files / noise commits (no real key was ever committed; history was not rewritten — see `notes/2026-12-23_license-gitignore-requirements.md`, written in Chinese).
+- 2026-12-24 (Thu): wrote the fourth blog draft `blog/2026-12-24_cursor-multi-agent-sales-system.md` (W8; 3rd planned publishable post) using only real W3–W6 code and offline self-test outputs, with Cursor's three modes (Chat / Composer / Agent) described as a workflow with prompt templates; added the "Technical blog" section above linking all four drafts; README updated with a W8 checkpoint snapshot (as of 12/24: README / diagram / demo excerpts / MIT licence done; blog links in place but none published; resume not written yet). No code or test changes; `pytest tests -q` → 72 passed, 18 offline scripts + `graphrag_min_demo.py --compare` exit 0. See `notes/2026-12-24_cursor-blog.md` (Chinese).
 
 ## Known limitations
 
