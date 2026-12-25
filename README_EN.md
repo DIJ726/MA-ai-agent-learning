@@ -32,6 +32,7 @@ A practice-and-artifact repository for an eight-week self-study program on AI Ag
 ├── docs/                 # MCP call-chain archives, RAG module map, PDF corpus source, Inspector screenshots
 ├── notes/                # daily study notes (2026-11-08 .. present)
 ├── blog/                 # stage retrospectives (drafts)
+├── resume/               # resume drafts: project experience (ready to paste) + requirement-by-requirement JD mapping (public repo, no contact details)
 ├── data/                 # knowledge corpus and local SQLite sample DB (generated/ignored files excluded)
 ├── LICENSE               # MIT License
 ├── requirements.txt / README.md / README_EN.md
@@ -289,14 +290,15 @@ Post 4 keeps the plan's original title. Its intro and section 10 state plainly t
 | W5 | LangGraph state-machine orchestration | `langgraph_min_graph.py`, `langgraph_intent_routing.py`, `langgraph_customer_service.py` |
 | W6 | Multi-agent skeleton, RAG pipeline, GraphRAG comparison, PDF corpus | `crew_*.py`, `rag_retriever.py`, `langgraph_rag_service.py`, `graphrag_min_demo.py`, `scripts/make_pdf_corpus.py` |
 | W7 (deferred) | Original theme: A2A protocol + full-stack deployment; only the Sunday observability + minimal deployment skeleton were delivered | `observability.py`, `agent_api.py`, `docker/Dockerfile`, `docker/docker-compose.yml`, `.dockerignore` |
-| W8 (in progress) | Wrap-up: `src/` `tests/` `docs/` `docker/` layout, unit tests, bilingual README, license, release prep | `tests/` (72 pytest cases), `src/`, `docker/`, `README.md`, `README_EN.md`, `LICENSE`, `blog/` (4th draft) |
+| W8 (in progress) | Wrap-up: `src/` `tests/` `docs/` `docker/` layout, unit tests, bilingual README, license, release prep | `tests/` (72 pytest cases), `src/`, `docker/`, `README.md`, `README_EN.md`, `LICENSE`, `blog/` (4th draft), `resume/` (resume draft + JD mapping) |
 
 Notes:
 
 - W7 checkpoints: 0/3 met (two agents delegating via A2A: not done; FastAPI + frontend + `docker compose` one-click start: FastAPI offline tests pass and compose files exist, but there is no frontend and compose has never been executed; demo video/GIF: not done). W7 is deferred, not claimed as achieved. The full W7 backlog is listed in `notes/2026-12-20_observability-and-deploy.md` section 6.
-- Earlier notes are written in Chinese; see `notes/` for the day-by-day record (2026-11-08 .. 2026-12-24) and `blog/` for stage retrospectives.
+- Earlier notes are written in Chinese; see `notes/` for the day-by-day record (2026-11-08 .. 2026-12-25) and `blog/` for stage retrospectives.
 - 2026-12-23 (Wed): added the MIT `LICENSE`; expanded `.gitignore` (`.env.*`, caches, virtualenvs, editor files, logs, `data/rag_index.json`); `requirements.txt` now declares `pydantic>=2` explicitly, carries the measured versions as comments and was verified in a fresh venv (72 passed, 19 scripts exit 0); commit history audited for secrets / large files / noise commits (no real key was ever committed; history was not rewritten — see `notes/2026-12-23_license-gitignore-requirements.md`, written in Chinese).
 - 2026-12-24 (Thu): wrote the fourth blog draft `blog/2026-12-24_cursor-multi-agent-sales-system.md` (W8; 3rd planned publishable post) using only real W3–W6 code and offline self-test outputs, with Cursor's three modes (Chat / Composer / Agent) described as a workflow with prompt templates; added the "Technical blog" section above linking all four drafts; README updated with a W8 checkpoint snapshot (as of 12/24: README / diagram / demo excerpts / MIT licence done; blog links in place but none published; resume not written yet). No code or test changes; `pytest tests -q` → 72 passed, 18 offline scripts + `graphrag_min_demo.py --compare` exit 0. See `notes/2026-12-24_cursor-blog.md` (Chinese).
+- 2026-12-25 (Fri): wrote the resume drafts (all Chinese, since the target postings are Chinese). `resume/README.md` holds the header placeholders (name / phone / school are placeholders — this is a public repo), the project-experience section ready to paste (5 bullets) and a skills list graded by real evidence. `resume/jd-mapping.md` maps 19 requirements distilled from six public postings (Liepin, Zhaopin, 360 campus, Guopin, Meitu, Tianfu — search snippets only, no real target JD obtained yet) to verifiable evidence in this repo: 8 directly proven, 4 partial, 5 not proven (not written on the resume: Docker in practice, official CrewAI, vector databases, RAGAS-style evaluation, A2A, Cursor hands-on, production launch), 2 to fill in truthfully. No code or test changes; `pytest tests -q` → 72 passed, 18 offline scripts + `graphrag_min_demo.py --compare` exit 0. See `notes/2026-12-25_resume-jd-mapping.md` (Chinese).
 
 ## Known limitations
 
