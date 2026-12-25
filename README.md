@@ -22,7 +22,7 @@
 | W5 | LangGraph 状态机工作流编排 | `langgraph_min_graph.py`、`langgraph_intent_routing.py`、`langgraph_customer_service.py` |
 | W6 | CrewAI 多智能体骨架、RAG 知识库检索、GraphRAG 对照、PDF 语料接入 | `crew_min_crew.py`、`crew_review_rework.py`、`crew_agent_tooluse.py`、`rag_retriever.py`、`langgraph_rag_service.py`、`graphrag_min_demo.py`、`scripts/make_pdf_corpus.py` |
 | W7（顺延） | 原文主题：A2A 协议 + 全栈工程化部署；实际只做了周日可观测 + 最小部署骨架 | `observability.py`、`agent_api.py`、`Dockerfile`、`docker-compose.yml`、`.dockerignore` |
-| W8（进行中） | 项目收尾：目录整理 `src/` `tests/` `docs/` `docker/`、单元测试、发布准备 | `tests/`（pytest 72 例）、`src/`、`docker/`、`README.md`、`README_EN.md`、`LICENSE`、`blog/`（第 4 篇草稿） |
+| W8（进行中） | 项目收尾：目录整理 `src/` `tests/` `docs/` `docker/`、单元测试、发布准备 | `tests/`（pytest 72 例）、`src/`、`docker/`、`README.md`、`README_EN.md`、`LICENSE`、`blog/`（第 4 篇草稿）、`resume/`（简历底稿 + JD 逐条映射） |
 
 注：2026-12-21 起除 `scripts/` 外，全部 `.py` 已迁入 `src/`，表中文件名均位于 `src/`。
 
@@ -63,6 +63,7 @@
 │   └── make_pdf_corpus.py          # Markdown 语料 → 真实中文 PDF（chromium 无头打印）
 ├── notes/                          # 每日学习笔记
 ├── blog/                           # 阶段复盘博客草稿
+├── resume/                         # 简历底稿：项目经历投递版 + JD 逐条映射（公开仓库，不含个人联系方式）
 ├── docs/                           # MCP 调用链路存档、RAG 模块地图、PDF 语料源（corpus/*.md）
 ├── data/                           # 知识库语料（knowledge/*.md、生成物 *.pdf 不入库）与本地 SQLite 示例库（不入库）
 ├── LICENSE                         # MIT License
@@ -412,12 +413,17 @@ $ curl -s http://127.0.0.1:8000/health
   - **如实声明（写在文中开头与第十节）**：本机未安装 Cursor（`notes/2026-11-09` 有记录），文中没有 Cursor 实操截图 / 录屏；仓库里没有 CRM 式「销售系统」成品，销售角色是已有通用组件的映射设计，多智能体三件套的示例角色是「研究员 → 撰稿人 → 评审」；官方 `crewai` 未用、A2A 委派未做、真实 LLM 端到端未持续验证。
   - README 新增「技术博客（草稿，尚未发布到平台）」小节，4 篇草稿相对链接全部挂上；4 篇均未发布到平台。
   - 本日未改代码与测试；复跑 `pytest tests -q` → 72 passed，18 个离线自测脚本 + `graphrag_min_demo.py --compare` 全部 exit 0。详见 `notes/2026-12-24_cursor-blog.md`。
+- 12/25（周五）：计划原文「简历项目栏撰写（对照 JD 逐条映射）」。
+  - 新增 `resume/README.md`：简历头部占位（`〈姓名〉` / `〈手机号〉` / `〈学校〉` 等，公开仓库不写联系方式）+ 项目经历**投递版 5 条**（LangGraph 客服工作流 / 自研 RAG 检索底座 / 检索可控与 GraphRAG / MCP 与工具调用护栏 / 服务化与可观测）+ 按真实掌握程度分级的技能栏 + 投递前检查清单。
+  - 新增 `resume/jd-mapping.md`：要求池来自 6 条公开招聘信息摘要（猎聘、智联、360 校招、国聘、美图、天府招聘云，2026-12-25 检索；**未拿到本人目标岗位的真实 JD 原文**）→ 归纳 19 条要求 → 逐条给出仓库可复验证明与判定：✅ 有直接证明 8 条、🟡 部分具备 4 条、❌ 无证明 5 条、如实填写 2 条；另附「5 条要点 → 证据索引」「不能写进简历的 8 种说法」「差距清单」。
+  - **明确不写的**：Docker 实跑（未构建运行）、官方 CrewAI、Milvus / FAISS / pgvector、RAGAS 类评测、A2A、Cursor 实操、生产上线、多智能体销售系统成品。
+  - 本日未改代码与测试；复跑 `pytest tests -q` → 72 passed，18 个离线自测脚本 + `graphrag_min_demo.py --compare` 全部 exit 0。详见 `notes/2026-12-25_resume-jd-mapping.md`。
 
-## W8 检查点对照（截至 2026-12-24，周日 12/27 最终核对）
+## W8 检查点对照（截至 2026-12-25，周日 12/27 最终核对）
 
 - [~] GitHub 项目 Public 发布，README/Demo/架构图/License 齐全 —— README（中英）、Mermaid 架构图、Demo 段（真实输出摘录，**无录屏 / GIF**）、MIT License 已齐；仓库匿名 API 显示当前已是 public（按计划周日 12/27 再确认）。
 - [~] 3 篇技术博客链接挂进 README —— 4 篇草稿（含计划口径 3 篇发布稿）相对链接已挂进 README；**均未发布到平台**（需本人账号）。
-- [ ] 简历完成，每条招聘要求都有对应证明 —— 未做（周五 12/25 待办）。
+- [~] 简历完成，每条招聘要求都有对应证明 —— 项目经历投递版（5 条）与技能栏已写入 `resume/README.md`，并按 6 条公开招聘归纳的 19 条要求逐条给了证据与判定（`resume/jd-mapping.md`：✅ 8 / 🟡 4 / ❌ 5 / 如实填写 2）；**真实目标 JD 原文尚未拿到**，教育经历与联系方式为占位待本人补，正式投递前需用真实 JD 重核一遍。
 
 ## 已知边界与遗留
 
