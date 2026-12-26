@@ -22,7 +22,7 @@
 | W5 | LangGraph 状态机工作流编排 | `langgraph_min_graph.py`、`langgraph_intent_routing.py`、`langgraph_customer_service.py` |
 | W6 | CrewAI 多智能体骨架、RAG 知识库检索、GraphRAG 对照、PDF 语料接入 | `crew_min_crew.py`、`crew_review_rework.py`、`crew_agent_tooluse.py`、`rag_retriever.py`、`langgraph_rag_service.py`、`graphrag_min_demo.py`、`scripts/make_pdf_corpus.py` |
 | W7（顺延） | 原文主题：A2A 协议 + 全栈工程化部署；实际只做了周日可观测 + 最小部署骨架 | `observability.py`、`agent_api.py`、`Dockerfile`、`docker-compose.yml`、`.dockerignore` |
-| W8（进行中） | 项目收尾：目录整理 `src/` `tests/` `docs/` `docker/`、单元测试、发布准备 | `tests/`（pytest 72 例）、`src/`、`docker/`、`README.md`、`README_EN.md`、`LICENSE`、`blog/`（第 4 篇草稿）、`resume/`（简历底稿 + JD 逐条映射） |
+| W8（进行中） | 项目收尾：目录整理 `src/` `tests/` `docs/` `docker/`、单元测试、发布准备 | `tests/`（pytest 72 例）、`src/`、`docker/`、`README.md`、`README_EN.md`、`LICENSE`、`blog/`（第 4 篇草稿）、`resume/`（简历底稿 + JD 逐条映射）、`interview/`（面试话术三题） |
 
 注：2026-12-21 起除 `scripts/` 外，全部 `.py` 已迁入 `src/`，表中文件名均位于 `src/`。
 
@@ -64,6 +64,7 @@
 ├── notes/                          # 每日学习笔记
 ├── blog/                           # 阶段复盘博客草稿
 ├── resume/                         # 简历底稿：项目经历投递版 + JD 逐条映射（公开仓库，不含个人联系方式）
+├── interview/                      # 面试话术三题：为何选 LangGraph / MCP vs 传统 function call / RAG 如何优化召回
 ├── docs/                           # MCP 调用链路存档、RAG 模块地图、PDF 语料源（corpus/*.md）
 ├── data/                           # 知识库语料（knowledge/*.md、生成物 *.pdf 不入库）与本地 SQLite 示例库（不入库）
 ├── LICENSE                         # MIT License
@@ -418,8 +419,15 @@ $ curl -s http://127.0.0.1:8000/health
   - 新增 `resume/jd-mapping.md`：要求池来自 6 条公开招聘信息摘要（猎聘、智联、360 校招、国聘、美图、天府招聘云，2026-12-25 检索；**未拿到本人目标岗位的真实 JD 原文**）→ 归纳 19 条要求 → 逐条给出仓库可复验证明与判定：✅ 有直接证明 8 条、🟡 部分具备 4 条、❌ 无证明 5 条、如实填写 2 条；另附「5 条要点 → 证据索引」「不能写进简历的 8 种说法」「差距清单」。
   - **明确不写的**：Docker 实跑（未构建运行）、官方 CrewAI、Milvus / FAISS / pgvector、RAGAS 类评测、A2A、Cursor 实操、生产上线、多智能体销售系统成品。
   - 本日未改代码与测试；复跑 `pytest tests -q` → 72 passed，18 个离线自测脚本 + `graphrag_min_demo.py --compare` 全部 exit 0。详见 `notes/2026-12-25_resume-jd-mapping.md`。
+- 12/26（周六）：计划原文「准备面试话术：为何选 LangGraph？MCP vs 传统 function call？RAG 如何优化召回？」（Windows 桌面在线，已核对原文第 129–146 行）。
+  - 新增 `interview/interview-qa.md`：速答卡 + 三题正文，每题含「30 秒版 → 对比表 / 原理 → 项目证据（文件 / 常量 / 实测数字）→ 踩过的坑 → 追问与答 → 底线别这样说」；文末附通用红线、开讲前可复跑的离线命令与参考资料链接。
+  - 三题主线：① 选 LangGraph 是手搓 ReAct 之后为状态持久化 / 条件路由 / 人工确认中断而选；② MCP 与 function calling 不在同一层（模型侧调用意图 vs 工具侧开放协议，项目里经 `mcp_db_tool.py` 把订单 MCP 工具桥接回注册表）；③ RAG 召回按切块 / 查询 / 召回 / 重排 / 阈值 / 评估分环节治，列出分节硬切、字面覆盖度重排、阈值过滤、增量索引、PDF 部首归一、GraphRAG 对照的实测前后数字。
+  - 如实边界：仓库的 function calling 是 ReAct 文本协议、未接原生 `tools` 字段；LangGraph 生产级 checkpointer、RAG 的 query 改写 / 混合检索 / 交叉编码器 rerank / 标注集评测均未做，文档里写明「没做」。
+  - 本日未改代码与测试；复跑 `pytest tests -q` → 72 passed，客服工作流 / RAG 服务 / 检索底座 / MCP 客户端与桥接 / crew 三件套共 8 个脚本 + `graphrag_min_demo.py --compare` 全部 exit 0。详见 `notes/2026-12-26_interview-talking-points.md`。
 
-## W8 检查点对照（截至 2026-12-25，周日 12/27 最终核对）
+## W8 检查点对照（截至 2026-12-26，周日 12/27 最终核对）
+
+> 12/26 周六：面试话术三题已入库 `interview/interview-qa.md`；三项检查点状态不变（仍为 `[~]`），周日 12/27 最终核对。
 
 - [~] GitHub 项目 Public 发布，README/Demo/架构图/License 齐全 —— README（中英）、Mermaid 架构图、Demo 段（真实输出摘录，**无录屏 / GIF**）、MIT License 已齐；仓库匿名 API 显示当前已是 public（按计划周日 12/27 再确认）。
 - [~] 3 篇技术博客链接挂进 README —— 4 篇草稿（含计划口径 3 篇发布稿）相对链接已挂进 README；**均未发布到平台**（需本人账号）。
